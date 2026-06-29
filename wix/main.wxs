@@ -1,0 +1,111 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!--
+  AutoSync Windows MSI 安装包模板 (WiX v3)
+  由 cargo-wix 基于此模板 + harvest 自动填充文件清单。
+  版本号硬编码为 0.1.0，与 Cargo.toml 保持一致；如需动态可改用 !(wix.Variable)。
+  说明：Product 的 Codepage=1252（西欧），故 MSI 字符串属性（Description 等）
+        使用英文以避免编码问题；中文仅出现在本注释中（不影响编译产物）。
+-->
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+  <Product
+    Name='AutoSync'
+    Manufacturer='AutoSync'
+    Version='0.1.0'
+    Language='1033'
+    Codepage='1252'
+    Id='*'>
+
+    <Package
+      Id='*'
+      Keywords='Installer'
+      Description='AutoSync - Backup and Sync Tool'
+      Manufacturer='AutoSync'
+      InstallerVersion='200'
+      Platforms='x64'
+      Languages='1033'
+      Compressed='yes'
+      InstallScope='perMachine'
+      SummaryCodepage='1252' />
+
+    <MajorUpgrade
+      DowngradeErrorMessage='A newer version of AutoSync is already installed.' />
+    <Media Id='1' Cabinet='AutoSync.cab' EmbedCab='yes' />
+    <Property Id='DiskPrompt' Value='AutoSync Installation [1]' />
+
+    <Directory Id='TARGETDIR' Name='SourceDir'>
+      <Directory Id='ProgramFiles64Folder' Name='PFiles'>
+        <Directory Id='INSTALLDIR' Name='AutoSync'>
+          <!-- 主可执行文件 -->
+          <Component Id='MainExecutable' Guid='*' Win64='yes'>
+            <File
+              Id='AutoSyncExe'
+              Name='autosync.exe'
+              DiskId='1'
+              Source='target\release\autosync.exe'
+              KeyPath='yes' />
+            <!-- 开始菜单快捷方式 -->
+            <Shortcut
+              Id='StartMenuShortcut'
+              Name='AutoSync'
+              Description='AutoSync - Backup and Sync Tool'
+              Target='[INSTALLDIR]autosync.exe'
+              WorkingDirectory='INSTALLDIR'
+              Directory='StartMenuDir'
+              Icon='AutoSyncIcon.exe'
+              IconIndex='0'
+              Advertise='yes' />
+            <!-- 桌面快捷方式 -->
+            <Shortcut
+              Id='DesktopShortcut'
+              Name='AutoSync'
+              Description='AutoSync - Backup and Sync Tool'
+              Target='[INSTALLDIR]autosync.exe'
+              WorkingDirectory='INSTALLDIR'
+              Directory='DesktopFolder'
+              Icon='AutoSyncIcon.exe'
+              IconIndex='0'
+              Advertise='yes' />
+          </Component>
+
+          <!-- 图标文件（同时用作安装包/快捷方式图标源） -->
+          <Component Id='IconFile' Guid='*' Win64='yes'>
+            <File
+              Id='AutoSyncIco'
+              Name='icon.ico'
+              DiskId='1'
+              Source='assets\icon.ico'
+              KeyPath='yes' />
+          </Component>
+        </Directory>
+      </Directory>
+
+      <!-- 开始菜单目录 -->
+      <Directory Id='ProgramMenuFolder'>
+        <Directory Id='StartMenuDir' Name='AutoSync' />
+      </Directory>
+
+      <!-- 桌面目录 -->
+      <Directory Id='DesktopFolder' Name='Desktop' />
+    </Directory>
+
+    <!-- 安装包/快捷方式使用的图标 -->
+    <Icon Id='AutoSyncIcon.exe' SourceFile='assets\icon.ico' />
+    <Property Id='ARPPRODUCTICON' Value='AutoSyncIcon.exe' />
+
+    <Feature Id='Complete' Level='1' Title='AutoSync' Description='完整安装'>
+      <ComponentRef Id='MainExecutable' />
+      <ComponentRef Id='IconFile' />
+    </Feature>
+
+    <UI>
+      <UIRef Id='WixUI_InstallDir' />
+      <Property Id='WIXUI_INSTALLDIR' Value='INSTALLDIR' />
+    </UI>
+
+    <Property Id='WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT' Value='Launch AutoSync' />
+    <CustomAction Id='LaunchApp' Directory='INSTALLDIR' ExeCommand='[INSTALLDIR]autosync.exe' Return='asyncNoWait' />
+    <InstallExecuteSequence>
+      <Custom Action='LaunchApp' After='InstallFinalize' Condition='WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed' />
+    </InstallExecuteSequence>
+  </Product>
+</Wix>
