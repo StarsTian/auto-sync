@@ -54,6 +54,16 @@ pub fn card_with_header(
     });
 }
 
+/// 无标题的卡片容器：仅提供圆角、背景、边框，用于列表项等内嵌卡片。
+pub fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let frame = egui::Frame::group(ui.style())
+        .fill(theme::CARD_BG)
+        .stroke(egui::Stroke::new(1.0, theme::CARD_BORDER))
+        .rounding(egui::Rounding::same(theme::CARD_CORNER))
+        .inner_margin(egui::Margin::symmetric(theme::CARD_PADDING, theme::CARD_PADDING_SM));
+    frame.show(ui, add_contents);
+}
+
 /// 章节标题：accent 竖条 + 标题文字，用于页面顶部的页面名标题。
 /// 比纯 `ui.heading` 更有视觉锚点。
 pub fn section_title(ui: &mut egui::Ui, text: &str) {
@@ -132,15 +142,29 @@ pub fn stat_tile(
 
 /// 侧栏 Tab 按钮：垂直排列 icon + 文字，active 时左侧 accent 竖条 + 主色背景。
 /// 返回是否被点击。
+#[allow(dead_code)]
 pub fn sidebar_tab_button(
     ui: &mut egui::Ui,
     active: bool,
     icon: &str,
     label: &str,
 ) -> bool {
+    sidebar_tab_button_with_badge(ui, active, icon, label, None)
+}
+
+/// 侧栏 Tab 按钮（带活动徽标）：垂直排列 icon + 文字 + 可选小圆点徽标。
+/// `badge_color` 为 Some 时在按钮右侧显示小圆点，表示该页面有活动状态。
+/// 返回是否被点击。
+pub fn sidebar_tab_button_with_badge(
+    ui: &mut egui::Ui,
+    active: bool,
+    icon: &str,
+    label: &str,
+    badge_color: Option<egui::Color32>,
+) -> bool {
     let width = ui.available_width();
     let height = 42.0;
-    let (rect, response) =
+    let (rect, mut response) =
         ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let hovered = response.hovered();
     let bg = if active {
@@ -183,7 +207,7 @@ pub fn sidebar_tab_button(
         text_color,
     );
     let gap = 10.0;
-    let start_x = rect.min.x + 16.0; // 左对齐，留出 padding
+    let start_x = rect.min.x + 16.0;
     let center_y = rect.center().y;
     let icon_pos = egui::pos2(start_x, center_y - icon_galley.size().y / 2.0);
     let label_pos = egui::pos2(
@@ -194,6 +218,25 @@ pub fn sidebar_tab_button(
         .add(egui::Shape::galley(icon_pos, icon_galley, icon_color));
     ui.painter()
         .add(egui::Shape::galley(label_pos, label_galley, text_color));
+
+    // 活动徽标：右侧小圆点
+    if let Some(badge) = badge_color {
+        let badge_r = 4.0;
+        let badge_center = egui::pos2(
+            rect.max.x - 16.0,
+            rect.center().y,
+        );
+        ui.painter().circle_filled(badge_center, badge_r, badge);
+    }
+
+    // 快捷键提示 tooltip
+    let shortcut_map = [("概览", "Ctrl+1"), ("配置", "Ctrl+2"), ("手动同步", "Ctrl+3"), ("网络传输", "Ctrl+4"), ("链接分享", "Ctrl+5"), ("空间清理", "Ctrl+6"), ("日志", "Ctrl+7")];
+    for (name, key) in shortcut_map {
+        if label == name {
+            response = response.on_hover_text(format!("快捷键: {}", key));
+            break;
+        }
+    }
 
     response.clicked()
 }

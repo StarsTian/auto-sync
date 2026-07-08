@@ -85,6 +85,72 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                 egui::RichText::new("勾选可直接删除整个文件夹，或点击路径钻取大文件").size(11.0),
             );
             ui.add_space(theme::SP_SM);
+
+            // 空间可视化：水平条形图
+            let max_size = app.space_folders.iter().map(|f| f.size).max().unwrap_or(1);
+            let bar_height = 18.0;
+            let max_bar_width = ui.available_width() - 200.0;
+            let folder_data: Vec<(String, u64, bool)> = app
+                .space_folders
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let sel = app.space_folder_selected.get(i).copied().unwrap_or(false);
+                    (f.path.display().to_string(), f.size, sel)
+                })
+                .collect();
+            let selected_idx = app.space_selected_folder_idx;
+            for (i, (path_str, size, _sel)) in folder_data.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if let Some(sel) = app.space_folder_selected.get_mut(i) {
+                        ui.checkbox(sel, "");
+                    }
+                    let selected = selected_idx == Some(i);
+                    let r = ui.selectable_label(
+                        selected,
+                        egui::RichText::new(path_str.as_str())
+                            .monospace()
+                            .size(11.0),
+                    );
+                    if r.clicked() {
+                        app.drill_into_folder(i);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    let pct = if max_size > 0 { *size as f32 / max_size as f32 } else { 0.0 };
+                    let bar_w = pct * max_bar_width;
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(max_bar_width, bar_height),
+                        egui::Sense::hover(),
+                    );
+                    let rounding = egui::Rounding::same(4.0);
+                    ui.painter().rect_filled(rect, rounding, theme::CARD_BORDER);
+                    if bar_w > 0.0 {
+                        let bar_rect = egui::Rect::from_min_size(
+                            rect.min,
+                            egui::vec2(bar_w, bar_height),
+                        );
+                        let bar_color = if pct > 0.7 { theme::DANGER } else if pct > 0.4 { theme::WARN } else { theme::PRIMARY };
+                        ui.painter().rect_filled(bar_rect, rounding, bar_color);
+                    }
+                    let size_text = format_bytes(*size);
+                    let galley = ui.painter().layout_no_wrap(
+                        size_text,
+                        egui::FontId::proportional(11.0),
+                        theme::TEXT_PRIMARY,
+                    );
+                    ui.painter().add(egui::Shape::galley(
+                        egui::pos2(rect.max.x + 8.0, rect.center().y - galley.size().y / 2.0),
+                        galley,
+                        theme::TEXT_PRIMARY,
+                    ));
+                });
+                ui.add_space(2.0);
+            }
+
+            ui.add_space(theme::SP_SM);
+
             // 全选/取消全选 + 已选统计 + 删除选中文件夹按钮
             ui.horizontal(|ui| {
                 if ui.button("全选").clicked() {
@@ -137,59 +203,6 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
             });
 
             ui.add_space(theme::SP_SM);
-
-            let folder_rows: Vec<(usize, String, u64, u64)> = app
-                .space_folders
-                .iter()
-                .enumerate()
-                .map(|(i, f)| (i, f.path.display().to_string(), f.size, f.file_count))
-                .collect();
-            let selected_idx = app.space_selected_folder_idx;
-            egui::ScrollArea::vertical()
-                .max_height(220.0)
-                .show(ui, |ui| {
-                    ui_helpers::striped_grid(
-                        ui,
-                        "space_folders_grid",
-                        &["选", "路径", "大小", "文件数"],
-                        theme::GRID_SPACING,
-                        |ui| {
-                            for (i, path_str, size, file_count) in &folder_rows {
-                                // 勾选框：直接删除整个文件夹用
-                                if let Some(sel) = app.space_folder_selected.get_mut(*i) {
-                                    ui.checkbox(sel, "");
-                                } else {
-                                    ui.label("");
-                                }
-                                // 点击路径行钻取大文件
-                                let selected = selected_idx == Some(*i);
-                                if selected {
-                                    ui.colored_label(theme::PRIMARY, "▶");
-                                } else {
-                                    ui.label("");
-                                }
-                                let r = ui.selectable_label(
-                                    selected,
-                                    egui::RichText::new(path_str.as_str())
-                                        .monospace()
-                                        .size(12.0),
-                                );
-                                if r.clicked() {
-                                    app.drill_into_folder(*i);
-                                }
-                                ui.colored_label(
-                                    theme::TEXT_PRIMARY,
-                                    egui::RichText::new(format_bytes(*size)).monospace(),
-                                );
-                                ui.colored_label(
-                                    theme::TEXT_MUTED,
-                                    file_count.to_string(),
-                                );
-                                ui.end_row();
-                            }
-                        },
-                    );
-                });
         });
 
         ui.add_space(theme::SP_MD);

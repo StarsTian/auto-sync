@@ -57,6 +57,23 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                 };
                 ui_helpers::stat_tile(ui, "失败", &failed.to_string(), Some(fail_color));
             });
+            // 速度和预估时间
+            if app.sync_speed > 0.0 {
+                ui.add_space(theme::SP_SM);
+                ui.horizontal(|ui| {
+                    ui_helpers::status_pill(ui, &format!("{:.1} 文件/秒", app.sync_speed), theme::ACCENT);
+                    if let Some(eta) = app.sync_eta_secs {
+                        let eta_text = if eta >= 3600 {
+                            format!("预估剩余 {}时{}分", eta / 3600, (eta % 3600) / 60)
+                        } else if eta >= 60 {
+                            format!("预估剩余 {}分{}秒", eta / 60, eta % 60)
+                        } else {
+                            format!("预估剩余 {}秒", eta)
+                        };
+                        ui_helpers::status_pill(ui, &eta_text, theme::TEXT_MUTED);
+                    }
+                });
+            }
             if !app.sync_current.is_empty() {
                 ui.add_space(theme::SP_SM);
                 ui.horizontal(|ui| {

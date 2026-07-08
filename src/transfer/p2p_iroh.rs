@@ -1,0 +1,1127 @@
+// iroh P2P 连接层：跨外网设备发现 + 文件传输
+//
+// 基于 iroh 的 QUIC 连接，通过公钥寻址实现 NAT 穿透。
+// - 自动打洞（hole punching），失败回退到 Relay 中继
+// - 公钥作为设备唯一标识，无需知道对方 IP
+// - 复用现有 protocol.rs 信令协议，通过 QUIC 双向流传输
+//
+// iroh Endpoint 在独立线程的 tokio runtime 中运行，
+// 通过 crossbeam channel 与主线程通信。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use iroh::endpoint::{presets, Connection, Endpoint};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+use super::error::{Result, TransferError};
+use super::protocol::{
+    compute_chunk_hash, compute_file_hash, read_frame, write_frame, FileMeta,
+    TransferDirection, TransferMessage, TransferStats, CHUNK_SIZE,
+};
+use super::TransferProgress;
+use crate::sync_engine::SyncCancel;
+
+/// iroh ALPN 协议标识
+const ALPN: &[u8] = b"autosync/transfer/1";
+
+/// 连接超时
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 发送缓冲区大小
+const SEND_BUF_SIZE: usize = 1024 * 1024;
+
+/// 进度推送间隔
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// 分块最大重试次数
+const MAX_CHUNK_RETRIES: u32 = 3;
+
+/// iroh 设备信息（用于设备列表显示）
+#[derive(Debug, Clone)]
+pub struct IrohDevice {
+    /// 设备名
+    pub name: String,
+    /// EndpointId 的 hex 编码字符串
+    pub endpoint_id: String,
+    /// 是否在线
+    pub connected: bool,
+}
+
+/// iroh 传输句柄
+pub struct IrohTransferHandle {
+    /// 停止信号
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    /// 线程句柄
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl IrohTransferHandle {
+    pub fn stop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for IrohTransferHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// iroh 接收服务启动结果
+pub struct IrohServerStartResult {
+    /// 本机 EndpointId（hex 字符串，用于分享给对端）
+    pub endpoint_id: String,
+    /// 接收服务句柄
+    pub handle: IrohTransferHandle,
+}
+
+/// 启动 iroh 接收服务
+///
+/// 在独立线程中运行 tokio runtime + iroh Endpoint，
+/// 接受传入连接并接收文件。
+pub fn start_iroh_server(
+    device_name: String,
+    save_dir: PathBuf,
+    progress_tx: crossbeam_channel::Sender<TransferProgress>,
+    result_tx: crossbeam_channel::Sender<TransferStats>,
+    cancel: SyncCancel,
+) -> Result<IrohServerStartResult> {
+    std::fs::create_dir_all(&save_dir).map_err(|e| {
+        TransferError::Protocol(format!("创建接收目录失败: {}: {e}", save_dir.display()))
+    })?;
+
+    let (id_tx, id_rx) = std::sync::mpsc::channel::<std::result::Result<String, String>>();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let save_dir = Arc::new(save_dir);
+    let progress_tx = Arc::new(progress_tx);
+    let result_tx = Arc::new(result_tx);
+    let cancel = Arc::new(cancel);
+
+    let handle = thread::Builder::new()
+        .name("iroh-server".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = id_tx.send(Err(e.to_string()));
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                // 创建 iroh Endpoint，使用 N0 preset（内置 DNS 发现 + Relay）
+                let endpoint = match Endpoint::bind(presets::N0).await {
+                    Ok(ep) => ep,
+                    Err(e) => {
+                        let _ = id_tx.send(Err(format!("创建 iroh Endpoint 失败: {e}")));
+                        return;
+                    }
+                };
+
+                // 等待 Endpoint 连接到 Relay（获取网络地址）
+                endpoint.online().await;
+
+                let endpoint_id = endpoint.id().to_string();
+                let _ = id_tx.send(Ok(endpoint_id));
+
+                // 创建 Router，接受 ALPN 连接
+                let handler = Arc::new(IrohAcceptHandler {
+                    device_name: device_name.clone(),
+                    save_dir: save_dir.clone(),
+                    progress_tx: progress_tx.clone(),
+                    result_tx: result_tx.clone(),
+                    cancel: cancel.clone(),
+                });
+                let router = Router::builder(endpoint.clone())
+                    .accept(ALPN, handler)
+                    .spawn();
+
+                // 等待停止信号
+                let _ = stop_rx.await;
+                let _ = router.shutdown().await;
+                let _ = endpoint.close().await;
+            });
+        })
+        .map_err(|e| TransferError::Protocol(format!("启动 iroh 接收线程失败: {e}")))?;
+
+    let endpoint_id = id_rx
+        .recv_timeout(Duration::from_secs(30))
+        .map_err(|_| TransferError::Protocol("iroh 接收服务启动超时（30秒）".to_string()))?
+        .map_err(TransferError::Protocol)?;
+
+    Ok(IrohServerStartResult {
+        endpoint_id,
+        handle: IrohTransferHandle {
+            stop_tx: Some(stop_tx),
+            handle: Some(handle),
+        },
+    })
+}
+
+/// iroh 接收连接处理器
+#[derive(Debug, Clone)]
+struct IrohAcceptHandler {
+    device_name: String,
+    save_dir: Arc<PathBuf>,
+    progress_tx: Arc<crossbeam_channel::Sender<TransferProgress>>,
+    result_tx: Arc<crossbeam_channel::Sender<TransferStats>>,
+    cancel: Arc<SyncCancel>,
+}
+
+impl ProtocolHandler for IrohAcceptHandler {
+    fn accept(&self, connection: Connection) -> impl std::future::Future<Output = std::result::Result<(), AcceptError>> + Send {
+        let device_name = self.device_name.clone();
+        let save_dir = self.save_dir.clone();
+        let progress_tx = self.progress_tx.clone();
+        let result_tx = self.result_tx.clone();
+        let cancel = self.cancel.clone();
+        async move {
+            if let Err(e) = handle_iroh_connection(
+                connection,
+                device_name,
+                save_dir,
+                progress_tx,
+                result_tx,
+                cancel,
+            )
+            .await
+            {
+                crate::logger::push_log("ERROR", &format!("iroh 接收连接处理失败: {e}"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// 处理 iroh 连接：握手 -> 接收文件循环 -> Bye
+async fn handle_iroh_connection(
+    connection: Connection,
+    device_name: String,
+    save_dir: Arc<PathBuf>,
+    progress_tx: Arc<crossbeam_channel::Sender<TransferProgress>>,
+    result_tx: Arc<crossbeam_channel::Sender<TransferStats>>,
+    cancel: Arc<SyncCancel>,
+) -> Result<()> {
+    let (mut writer, mut reader) = connection
+        .accept_bi()
+        .await
+        .map_err(|e| TransferError::Protocol(format!("accept_bi 失败: {e}")))?;
+
+    let hello = read_frame(&mut reader).await?;
+    let (peer_device, peer_version) = match hello {
+        TransferMessage::Hello {
+            device_name,
+            protocol_version,
+        } => (device_name, protocol_version),
+        _ => return Err(TransferError::Protocol("期望 Hello 信令".to_string())),
+    };
+    if peer_version != super::discovery::PROTOCOL_VERSION {
+        let _ = write_frame(
+            &mut writer,
+            &TransferMessage::Ready {
+                accept: false,
+                save_dir: String::new(),
+                device_name,
+            },
+        )
+        .await;
+        return Err(TransferError::Protocol(format!(
+            "协议版本不兼容: 本机 {}, 对端 {}",
+            super::discovery::PROTOCOL_VERSION,
+            peer_version
+        )));
+    }
+    write_frame(
+        &mut writer,
+        &TransferMessage::Ready {
+            accept: true,
+            save_dir: save_dir.display().to_string(),
+            device_name,
+        },
+    )
+    .await?;
+
+    let mut stats = TransferStats {
+        direction: TransferDirection::Receive,
+        peer_device: peer_device.clone(),
+        ..Default::default()
+    };
+
+    loop {
+        if cancel.is_cancelled() {
+            stats.cancelled = true;
+            break;
+        }
+        let msg = match read_frame(&mut reader).await {
+            Ok(m) => m,
+            Err(TransferError::Io(_)) => break,
+            Err(e) => {
+                crate::logger::push_log("ERROR", &format!("接收信令失败: {e}"));
+                break;
+            }
+        };
+        match msg {
+            TransferMessage::FileMeta(meta) => {
+                let use_chunks = meta.chunk_count > 0;
+                let r = if use_chunks {
+                    receive_file_chunked(
+                        &mut reader,
+                        &mut writer,
+                        &meta,
+                        &save_dir,
+                        &progress_tx,
+                        &cancel,
+                    )
+                    .await
+                } else {
+                    receive_file_stream(
+                        &mut reader,
+                        &mut writer,
+                        &meta,
+                        &save_dir,
+                        &progress_tx,
+                        &cancel,
+                    )
+                    .await
+                };
+                let (success, hash_ok, msg) = match &r {
+                    Ok(()) => (true, true, String::new()),
+                    Err(TransferError::HashMismatch { expected, actual }) => {
+                        (false, false, format!("哈希不匹配: {} vs {}", expected, actual))
+                    }
+                    Err(e) => (false, false, e.to_string()),
+                };
+                if success {
+                    stats.files_received += 1;
+                    stats.bytes_transferred += meta.size;
+                } else {
+                    stats.files_failed += 1;
+                    crate::sync_engine::push_failure_bounded(
+                        &mut stats.failures,
+                        &mut stats.truncated_failures,
+                        save_dir.join(&meta.name),
+                        msg.clone(),
+                    );
+                }
+                let _ = write_frame(
+                    &mut writer,
+                    &TransferMessage::Done {
+                        success,
+                        hash_ok,
+                        msg,
+                    },
+                )
+                .await;
+            }
+            TransferMessage::Bye => break,
+            other => {
+                crate::logger::push_log(
+                    "WARN",
+                    &format!("接收阶段收到意外信令: {:?}", other),
+                );
+                break;
+            }
+        }
+    }
+
+    let _ = result_tx.send(stats);
+    Ok(())
+}
+
+/// 启动 iroh 发送：连接目标 EndpointId，发送文件
+///
+/// 在独立线程中运行 tokio runtime + iroh Endpoint。
+pub fn start_iroh_send(
+    target_endpoint_id: String,
+    target_name: String,
+    files: Vec<PathBuf>,
+    progress_tx: crossbeam_channel::Sender<TransferProgress>,
+    result_tx: crossbeam_channel::Sender<TransferStats>,
+    cancel: SyncCancel,
+) {
+    // 预留副本，用于线程 spawn 失败时上报错误
+    let err_target_name = target_name.clone();
+    let err_files = files.clone();
+    let err_result_tx = result_tx.clone();
+    thread::Builder::new()
+        .name("iroh-sender".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    crate::logger::push_log("ERROR", &format!("创建 iroh 发送 runtime 失败: {e}"));
+                    let _ = result_tx.send(TransferStats {
+                        direction: TransferDirection::Send,
+                        peer_device: target_name,
+                        files_failed: files.len() as u64,
+                        failures: files
+                            .iter()
+                            .map(|p| (p.clone(), format!("runtime 失败: {e}")))
+                            .collect(),
+                        ..Default::default()
+                    });
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let stats = run_iroh_send(
+                    target_endpoint_id,
+                    target_name,
+                    files,
+                    &progress_tx,
+                    &cancel,
+                )
+                .await;
+                let _ = result_tx.send(stats);
+            });
+        })
+        .map_err(|e| {
+            crate::logger::push_log("ERROR", &format!("启动 iroh 发送线程失败: {e}"));
+            let _ = err_result_tx.send(TransferStats {
+                direction: TransferDirection::Send,
+                peer_device: err_target_name,
+                files_failed: err_files.len() as u64,
+                failures: err_files
+                    .iter()
+                    .map(|p| (p.clone(), format!("启动发送线程失败: {e}")))
+                    .collect(),
+                ..Default::default()
+            });
+        })
+        .ok();
+}
+
+/// iroh 发送主逻辑
+async fn run_iroh_send(
+    target_endpoint_id: String,
+    target_name: String,
+    files: Vec<PathBuf>,
+    progress_tx: &crossbeam_channel::Sender<TransferProgress>,
+    cancel: &SyncCancel,
+) -> TransferStats {
+    let mut stats = TransferStats {
+        direction: TransferDirection::Send,
+        peer_device: target_name.clone(),
+        ..Default::default()
+    };
+
+    // 创建发送端 Endpoint
+    let endpoint = match Endpoint::bind(presets::N0).await {
+        Ok(ep) => ep,
+        Err(e) => {
+            crate::logger::push_log("ERROR", &format!("创建 iroh Endpoint 失败: {e}"));
+            stats.files_failed = files.len() as u64;
+            stats.failures = files
+                .iter()
+                .map(|p| (p.clone(), format!("创建 Endpoint 失败: {e}")))
+                .collect();
+            return stats;
+        }
+    };
+    endpoint.online().await;
+
+    // 解析目标 EndpointId
+    let endpoint_id: iroh::EndpointId = match target_endpoint_id.parse() {
+        Ok(id) => id,
+        Err(e) => {
+            crate::logger::push_log("ERROR", &format!("解析 EndpointId 失败: {e}"));
+            stats.files_failed = files.len() as u64;
+            return stats;
+        }
+    };
+
+    // 连接目标
+    crate::logger::push_log("INFO", &format!("正在连接 iroh 对端: {}", target_name));
+    let connection = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        endpoint.connect(endpoint_id, ALPN),
+    )
+    .await
+    {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => {
+            crate::logger::push_log("ERROR", &format!("iroh 连接失败: {e}"));
+            stats.files_failed = files.len() as u64;
+            stats.failures = files
+                .iter()
+                .map(|p| (p.clone(), format!("连接失败: {e}")))
+                .collect();
+            return stats;
+        }
+        Err(_) => {
+            crate::logger::push_log(
+                "ERROR",
+                &format!("iroh 连接超时（{}秒）", CONNECT_TIMEOUT.as_secs()),
+            );
+            stats.files_failed = files.len() as u64;
+            return stats;
+        }
+    };
+
+    let (mut writer, mut reader) = match connection.open_bi().await {
+        Ok(streams) => streams,
+        Err(e) => {
+            crate::logger::push_log("ERROR", &format!("打开 QUIC 流失败: {e}"));
+            stats.files_failed = files.len() as u64;
+            return stats;
+        }
+    };
+
+    crate::logger::push_log("INFO", &format!("已连接到 {}", target_name));
+
+    // 握手
+    let protocol_version = super::discovery::PROTOCOL_VERSION;
+    if let Err(e) = write_frame(
+        &mut writer,
+        &TransferMessage::Hello {
+            device_name: "self".to_string(),
+            protocol_version,
+        },
+    )
+    .await
+    {
+        crate::logger::push_log("ERROR", &format!("发送 Hello 失败: {e}"));
+        stats.files_failed = files.len() as u64;
+        return stats;
+    }
+
+    let peer_accept = match read_frame(&mut reader).await {
+        Ok(TransferMessage::Ready { accept, .. }) => accept,
+        Ok(_) => {
+            crate::logger::push_log("ERROR", "期望 Ready 信令");
+            stats.files_failed = files.len() as u64;
+            return stats;
+        }
+        Err(e) => {
+            crate::logger::push_log("ERROR", &format!("读取 Ready 失败: {e}"));
+            stats.files_failed = files.len() as u64;
+            return stats;
+        }
+    };
+
+    if !peer_accept {
+        crate::logger::push_log("WARN", "对端拒绝接收");
+        stats.files_failed = files.len() as u64;
+        stats.failures = files
+            .iter()
+            .map(|p| (p.clone(), "对端拒绝".to_string()))
+            .collect();
+        return stats;
+    }
+
+    let use_chunks = protocol_version >= 2;
+    let total = files.len() as u64;
+
+    for (idx, path) in files.iter().enumerate() {
+        if cancel.is_cancelled() {
+            stats.cancelled = true;
+            break;
+        }
+        match send_one_file(
+            &mut reader,
+            &mut writer,
+            path,
+            idx as u64,
+            total,
+            progress_tx,
+            cancel,
+            use_chunks,
+        )
+        .await
+        {
+            Ok(bytes_sent) => {
+                stats.files_sent += 1;
+                stats.bytes_transferred += bytes_sent;
+                crate::logger::push_log("INFO", &format!("已发送: {}", path.display()));
+            }
+            Err(e) => {
+                stats.files_failed += 1;
+                crate::sync_engine::push_failure_bounded(
+                    &mut stats.failures,
+                    &mut stats.truncated_failures,
+                    path.clone(),
+                    e.to_string(),
+                );
+                crate::logger::push_log("WARN", &format!("发送失败 {}: {e}", path.display()));
+            }
+        }
+    }
+
+    let _ = write_frame(&mut writer, &TransferMessage::Bye).await;
+    let _ = writer.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await;
+
+    stats
+}
+
+/// 发送单个文件（通过 QUIC 流）
+async fn send_one_file(
+    reader: &mut iroh::endpoint::RecvStream,
+    writer: &mut iroh::endpoint::SendStream,
+    path: &PathBuf,
+    idx: u64,
+    total: u64,
+    progress_tx: &crossbeam_channel::Sender<TransferProgress>,
+    cancel: &SyncCancel,
+    use_chunks: bool,
+) -> Result<u64> {
+    let meta = {
+        let path_clone = path.clone();
+        tokio::task::spawn_blocking(move || -> Result<FileMeta> {
+            let size = std::fs::metadata(&path_clone)?.len();
+            let hash = compute_file_hash(&path_clone)?;
+            let name = path_clone
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".to_string());
+            let chunk_count = FileMeta::calc_chunk_count(size, use_chunks);
+            Ok(FileMeta {
+                name,
+                size,
+                hash,
+                chunk_count,
+            })
+        })
+        .await
+        .map_err(|e| TransferError::Protocol(format!("元数据任务失败: {e}")))?
+        .map_err(|e| TransferError::Protocol(format!("读取文件元数据失败: {e}")))?
+    };
+
+    write_frame(writer, &TransferMessage::FileMeta(meta.clone())).await?;
+
+    let accept = read_frame(reader).await?;
+    let resume_offset = match accept {
+        TransferMessage::Accept { offset } => offset,
+        _ => return Err(TransferError::Protocol("期望 Accept 信令".to_string())),
+    };
+
+    if meta.chunk_count > 0 {
+        send_file_chunked(
+            reader,
+            writer,
+            path,
+            &meta,
+            idx,
+            total,
+            progress_tx,
+            cancel,
+            resume_offset,
+        )
+        .await
+    } else {
+        send_file_stream(
+            reader,
+            writer,
+            path,
+            &meta,
+            idx,
+            total,
+            progress_tx,
+            cancel,
+            resume_offset,
+        )
+        .await
+    }
+}
+
+/// 分块模式发送文件
+async fn send_file_chunked(
+    reader: &mut iroh::endpoint::RecvStream,
+    writer: &mut iroh::endpoint::SendStream,
+    path: &PathBuf,
+    meta: &FileMeta,
+    idx: u64,
+    total: u64,
+    progress_tx: &crossbeam_channel::Sender<TransferProgress>,
+    cancel: &SyncCancel,
+    resume_offset: u64,
+) -> Result<u64> {
+    let start_chunk = (resume_offset / CHUNK_SIZE) as usize;
+    let mut file = tokio::fs::File::open(path).await?;
+    if resume_offset > 0 {
+        file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
+    }
+
+    let mut buf = vec![0u8; CHUNK_SIZE as usize];
+    let mut processed: u64 = resume_offset;
+    let mut bytes_sent: u64 = 0;
+    let mut last_progress = std::time::Instant::now();
+
+    for chunk_idx in start_chunk..(meta.chunk_count as usize) {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Protocol("发送已取消".to_string()));
+        }
+
+        let chunk_offset = chunk_idx as u64 * CHUNK_SIZE;
+        let chunk_len = ((meta.size - chunk_offset).min(CHUNK_SIZE)) as usize;
+
+        let n = file.read(&mut buf[..chunk_len]).await?;
+        if n == 0 {
+            break;
+        }
+        let chunk_data = &buf[..n];
+        let chunk_hash = compute_chunk_hash(chunk_data);
+
+        let mut retries = 0u32;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(TransferError::Protocol("发送已取消".to_string()));
+            }
+
+            write_frame(
+                writer,
+                &TransferMessage::Chunk {
+                    index: chunk_idx as u64,
+                    offset: chunk_offset,
+                    size: n as u32,
+                    hash: chunk_hash.clone(),
+                },
+            )
+            .await?;
+            AsyncWriteExt::write_all(writer, chunk_data).await?;
+            writer.flush().await?;
+
+            let ack = read_frame(reader).await?;
+            match ack {
+                TransferMessage::ChunkAck {
+                    index,
+                    ok,
+                    hash_ok,
+                } => {
+                    if index != chunk_idx as u64 {
+                        return Err(TransferError::Protocol(format!(
+                            "分块 ACK 序号不匹配: 期望 {} 收到 {}",
+                            chunk_idx, index
+                        )));
+                    }
+                    if ok && hash_ok {
+                        break;
+                    }
+                    if !hash_ok {
+                        retries += 1;
+                        if retries >= MAX_CHUNK_RETRIES {
+                            return Err(TransferError::Protocol(format!(
+                                "分块 {} 哈希校验失败，重试 {} 次后放弃",
+                                chunk_idx, MAX_CHUNK_RETRIES
+                            )));
+                        }
+                        continue;
+                    }
+                    return Err(TransferError::Protocol(format!(
+                        "分块 {} 被对端拒绝",
+                        chunk_idx
+                    )));
+                }
+                _ => {
+                    return Err(TransferError::Protocol(
+                        "期望 ChunkAck 信令".to_string(),
+                    ));
+                }
+            }
+        }
+
+        processed += n as u64;
+        bytes_sent += n as u64;
+
+        if last_progress.elapsed() >= PROGRESS_INTERVAL || processed >= meta.size {
+            last_progress = std::time::Instant::now();
+            let _ = progress_tx.try_send(TransferProgress {
+                current_file: meta.name.clone(),
+                processed_bytes: processed,
+                total_bytes: meta.size,
+                files_done: idx,
+                files_total: total,
+                direction: TransferDirection::Send,
+            });
+        }
+    }
+
+    let done = read_frame(reader).await?;
+    match done {
+        TransferMessage::Done {
+            success,
+            hash_ok,
+            msg,
+        } => {
+            if success && hash_ok {
+                Ok(bytes_sent)
+            } else {
+                Err(TransferError::Protocol(format!("对端校验失败: {msg}")))
+            }
+        }
+        _ => Err(TransferError::Protocol("期望 Done 信令".to_string())),
+    }
+}
+
+/// 整文件流式发送（小文件）
+async fn send_file_stream(
+    reader: &mut iroh::endpoint::RecvStream,
+    writer: &mut iroh::endpoint::SendStream,
+    path: &PathBuf,
+    meta: &FileMeta,
+    idx: u64,
+    total: u64,
+    progress_tx: &crossbeam_channel::Sender<TransferProgress>,
+    cancel: &SyncCancel,
+    resume_offset: u64,
+) -> Result<u64> {
+    let mut file = tokio::fs::File::open(path).await?;
+    if resume_offset > 0 {
+        file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
+    }
+
+    let mut buf = vec![0u8; SEND_BUF_SIZE];
+    let mut processed: u64 = resume_offset;
+    let mut last_progress = std::time::Instant::now();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Protocol("发送已取消".to_string()));
+        }
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        AsyncWriteExt::write_all(writer, &buf[..n]).await?;
+        processed += n as u64;
+        if last_progress.elapsed() >= PROGRESS_INTERVAL || processed >= meta.size {
+            last_progress = std::time::Instant::now();
+            let _ = progress_tx.try_send(TransferProgress {
+                current_file: meta.name.clone(),
+                processed_bytes: processed,
+                total_bytes: meta.size,
+                files_done: idx,
+                files_total: total,
+                direction: TransferDirection::Send,
+            });
+        }
+    }
+    writer.flush().await?;
+
+    let bytes_sent = processed - resume_offset;
+
+    let done = read_frame(reader).await?;
+    match done {
+        TransferMessage::Done {
+            success,
+            hash_ok,
+            msg,
+        } => {
+            if success && hash_ok {
+                Ok(bytes_sent)
+            } else {
+                Err(TransferError::Protocol(format!("对端校验失败: {msg}")))
+            }
+        }
+        _ => Err(TransferError::Protocol("期望 Done 信令".to_string())),
+    }
+}
+
+// === 接收端文件写入（与 server.rs 逻辑一致，适配 QUIC 流类型） ===
+
+/// 分块模式接收文件
+async fn receive_file_chunked(
+    reader: &mut iroh::endpoint::RecvStream,
+    writer: &mut iroh::endpoint::SendStream,
+    meta: &FileMeta,
+    save_dir: &std::path::Path,
+    progress_tx: &crossbeam_channel::Sender<TransferProgress>,
+    cancel: &SyncCancel,
+) -> Result<()> {
+    use super::server::resolve_conflict;
+    let safe_name = std::path::Path::new(&meta.name)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "received".to_string());
+    let dest = resolve_conflict(save_dir, &safe_name);
+    let tmp_path = dest.with_extension("part");
+
+    if let Ok(avail) = super::server::available_space(save_dir) {
+        if avail < meta.size {
+            return Err(TransferError::InsufficientSpace {
+                required: meta.size,
+                available: avail,
+            });
+        }
+    }
+
+    let resume_offset = super::server::compute_resume_offset_pub(save_dir, meta);
+
+    write_frame(
+        writer,
+        &TransferMessage::Accept {
+            offset: resume_offset,
+        },
+    )
+    .await?;
+
+    let start_chunk = (resume_offset / CHUNK_SIZE) as u64;
+    let file = if resume_offset > 0 && tmp_path.exists() {
+        tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp_path)
+            .await?
+    } else {
+        tokio::fs::File::create(&tmp_path).await?
+    };
+    let mut writer_file = file;
+
+    let mut processed: u64 = resume_offset;
+    let mut last_progress = std::time::Instant::now();
+    let mut completed_chunks: Vec<u64> = Vec::new();
+
+    loop {
+        if cancel.is_cancelled() {
+            super::server::save_resume_meta_pub(&tmp_path, meta, &completed_chunks);
+            return Err(TransferError::Protocol("接收已取消（可续传）".to_string()));
+        }
+
+        let msg = match read_frame(reader).await {
+            Ok(m) => m,
+            Err(TransferError::Io(_)) => {
+                super::server::save_resume_meta_pub(&tmp_path, meta, &completed_chunks);
+                return Err(TransferError::Protocol(
+                    "连接断开（已保存进度，可续传）".to_string(),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+
+        match msg {
+            TransferMessage::Chunk {
+                index,
+                offset,
+                size,
+                hash: expected_hash,
+            } => {
+                // 校验分块大小不超过 CHUNK_SIZE，防止恶意对端发送超大 size 导致 OOM
+                if size as u64 > CHUNK_SIZE {
+                    return Err(TransferError::Protocol(format!(
+                        "分块大小 {} 超过上限 {}",
+                        size, CHUNK_SIZE
+                    )));
+                }
+                if index < start_chunk {
+                    let mut discard_buf = vec![0u8; size as usize];
+                    let _ = reader.read_exact(&mut discard_buf).await;
+                    let _ = write_frame(
+                        writer,
+                        &TransferMessage::ChunkAck {
+                            index,
+                            ok: true,
+                            hash_ok: true,
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+
+                let mut chunk_data = vec![0u8; size as usize];
+                AsyncReadExt::read_exact(reader, &mut chunk_data[..]).await?;
+
+                let actual_hash = compute_chunk_hash(&chunk_data);
+                let hash_ok = actual_hash == expected_hash;
+
+                if hash_ok {
+                    writer_file
+                        .seek(std::io::SeekFrom::Start(offset))
+                        .await?;
+                    writer_file.write_all(&chunk_data).await?;
+                    writer_file.flush().await?;
+
+                    if index >= meta.chunk_count {
+                        return Err(TransferError::Protocol(format!(
+                            "分块索引 {} 超过分块总数 {}",
+                            index, meta.chunk_count
+                        )));
+                    }
+                    completed_chunks.push(index);
+                    processed = (index + 1) * CHUNK_SIZE;
+                    if processed > meta.size {
+                        processed = meta.size;
+                    }
+                }
+
+                let _ = write_frame(
+                    writer,
+                    &TransferMessage::ChunkAck {
+                        index,
+                        ok: true,
+                        hash_ok,
+                    },
+                )
+                .await;
+
+                if last_progress.elapsed() >= PROGRESS_INTERVAL || processed >= meta.size {
+                    last_progress = std::time::Instant::now();
+                    let _ = progress_tx.try_send(TransferProgress {
+                        current_file: safe_name.clone(),
+                        processed_bytes: processed,
+                        total_bytes: meta.size,
+                        files_done: 0,
+                        files_total: 0,
+                        direction: TransferDirection::Receive,
+                    });
+                }
+            }
+            other => {
+                return Err(TransferError::Protocol(format!(
+                    "分块模式下收到意外信令: {:?}",
+                    other
+                )));
+            }
+        }
+
+        if completed_chunks.len() as u64 >= meta.chunk_count {
+            break;
+        }
+    }
+
+    writer_file.flush().await?;
+    {
+        let tmp_sync = tmp_path.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let f = std::fs::File::open(&tmp_sync)?;
+            f.sync_all()
+        })
+        .await
+        .map_err(|e| TransferError::Protocol(format!("fsync 任务失败: {e}")))??;
+    }
+    drop(writer_file);
+
+    let tmp_clone = tmp_path.clone();
+    let actual_hash = tokio::task::spawn_blocking(move || compute_file_hash(&tmp_clone))
+        .await
+        .map_err(|e| TransferError::Protocol(format!("哈希计算任务失败: {e}")))??;
+
+    if actual_hash != meta.hash {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        super::server::cleanup_resume_meta(&tmp_path);
+        return Err(TransferError::HashMismatch {
+            expected: meta.hash.clone(),
+            actual: actual_hash,
+        });
+    }
+
+    tokio::fs::rename(&tmp_path, &dest).await?;
+    super::server::cleanup_resume_meta(&tmp_path);
+    Ok(())
+}
+
+/// 整文件流式接收（小文件）
+async fn receive_file_stream(
+    reader: &mut iroh::endpoint::RecvStream,
+    writer: &mut iroh::endpoint::SendStream,
+    meta: &FileMeta,
+    save_dir: &std::path::Path,
+    progress_tx: &crossbeam_channel::Sender<TransferProgress>,
+    cancel: &SyncCancel,
+) -> Result<()> {
+    use super::server::resolve_conflict;
+    let safe_name = std::path::Path::new(&meta.name)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "received".to_string());
+    let dest = resolve_conflict(save_dir, &safe_name);
+    let tmp_path = dest.with_extension("part");
+
+    if let Ok(avail) = super::server::available_space(save_dir) {
+        if avail < meta.size {
+            return Err(TransferError::InsufficientSpace {
+                required: meta.size,
+                available: avail,
+            });
+        }
+    }
+
+    let resume_offset = super::server::compute_resume_offset_pub(save_dir, meta);
+
+    write_frame(
+        writer,
+        &TransferMessage::Accept {
+            offset: resume_offset,
+        },
+    )
+    .await?;
+
+    let remaining = meta.size - resume_offset;
+    let file = if resume_offset > 0 && tmp_path.exists() {
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&tmp_path)
+            .await?
+    } else {
+        tokio::fs::File::create(&tmp_path).await?
+    };
+    let mut writer_file = file;
+
+    let mut remaining = remaining;
+    let mut buf = vec![0u8; SEND_BUF_SIZE];
+    let mut processed: u64 = resume_offset;
+    let mut last_progress = std::time::Instant::now();
+    while remaining > 0 {
+        if cancel.is_cancelled() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(TransferError::Protocol("接收已取消".to_string()));
+        }
+        let to_read = remaining.min(buf.len() as u64) as usize;
+        let n = AsyncReadExt::read_exact(reader, &mut buf[..to_read]).await?;
+        writer_file.write_all(&buf[..n]).await?;
+        remaining -= n as u64;
+        processed += n as u64;
+        if last_progress.elapsed() >= PROGRESS_INTERVAL || remaining == 0 {
+            last_progress = std::time::Instant::now();
+            let _ = progress_tx.try_send(TransferProgress {
+                current_file: safe_name.clone(),
+                processed_bytes: processed,
+                total_bytes: meta.size,
+                files_done: 0,
+                files_total: 0,
+                direction: TransferDirection::Receive,
+            });
+        }
+    }
+    writer_file.flush().await?;
+    {
+        let tmp_sync = tmp_path.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let f = std::fs::File::open(&tmp_sync)?;
+            f.sync_all()
+        })
+        .await
+        .map_err(|e| TransferError::Protocol(format!("fsync 任务失败: {e}")))??;
+    }
+    drop(writer_file);
+
+    let tmp_clone = tmp_path.clone();
+    let actual_hash = tokio::task::spawn_blocking(move || compute_file_hash(&tmp_clone))
+        .await
+        .map_err(|e| TransferError::Protocol(format!("哈希计算任务失败: {e}")))??;
+    if actual_hash != meta.hash {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        super::server::cleanup_resume_meta(&tmp_path);
+        return Err(TransferError::HashMismatch {
+            expected: meta.hash.clone(),
+            actual: actual_hash,
+        });
+    }
+
+    tokio::fs::rename(&tmp_path, &dest).await?;
+    super::server::cleanup_resume_meta(&tmp_path);
+    Ok(())
+}

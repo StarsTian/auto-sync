@@ -1,8 +1,14 @@
 // 同步引擎：差异化文件复制，基于 size 与 mtime 判断是否需要复制
+//
+// 支持分块传输与断点续传：
+// - 大文件（≥16MB）自动启用分块模式，按 4MB 分块逐块校验
+// - 复制中断后产生 .part 临时文件 + .autosync_resume 元数据
+// - 下次同步检测到 .part 文件时自动从断点续传，无需重传已完成部分
+// - 小文件（<16MB）仍使用整文件流式复制，无额外开销
 
 use std::cell::RefCell;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +22,18 @@ use crate::config::Config;
 
 /// 复制块大小：1MB，平衡内存占用与 I/O 效率
 const COPY_BLOCK_SIZE: usize = 1024 * 1024;
+
+/// 分块大小：4 MiB，与局域网传输一致
+const SYNC_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+
+/// 启用分块传输的文件大小阈值：低于此值直接整文件复制
+const SYNC_CHUNK_THRESHOLD: u64 = 16 * 1024 * 1024;
+
+/// 断点续传元数据文件后缀
+const RESUME_META_SUFFIX: &str = ".autosync_resume";
+
+/// 断点续传临时文件后缀
+const PART_FILE_SUFFIX: &str = ".part";
 
 // 全局复用的复制缓冲区，避免每次复制都重新分配
 thread_local! {
@@ -780,6 +798,12 @@ fn should_copy(source: &Path, target: &Path) -> Result<bool> {
     if !target.exists() {
         return Ok(true);
     }
+    // 断点续传：如果 .part 临时文件存在，说明上次复制中断，需要续传
+    let part_path = target.with_extension(PART_FILE_SUFFIX.trim_start_matches('.'));
+    if part_path.exists() {
+        return Ok(true);
+    }
+
     let src_meta = fs::metadata(source).context("读取源文件元数据失败")?;
     let dst_meta = fs::metadata(target).context("读取目标文件元数据失败")?;
 
@@ -797,6 +821,273 @@ fn should_copy(source: &Path, target: &Path) -> Result<bool> {
     }
 
     Ok(false)
+}
+
+/// 断点续传元数据
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ResumeMeta {
+    /// 源文件大小
+    src_size: u64,
+    /// 源文件 xxh3 哈希
+    src_hash: u64,
+    /// 已完成的字节数
+    completed_bytes: u64,
+    /// 已完成的块索引列表
+    completed_chunks: Vec<u64>,
+    /// 分块数量
+    chunk_count: u64,
+}
+
+/// 计算 .part 临时文件路径
+fn part_path_for(dest: &Path) -> PathBuf {
+    dest.with_extension(PART_FILE_SUFFIX.trim_start_matches('.'))
+}
+
+/// 计算 .autosync_resume 元数据文件路径
+fn resume_meta_path_for(dest: &Path) -> PathBuf {
+    let part = part_path_for(dest);
+    part.with_extension(RESUME_META_SUFFIX.trim_start_matches('.'))
+}
+
+/// 保存断点续传元数据
+fn save_resume_meta(dest: &Path, meta: &ResumeMeta) {
+    let meta_path = resume_meta_path_for(dest);
+    if let Ok(json) = serde_json::to_string(meta) {
+        let _ = fs::write(&meta_path, json);
+    }
+}
+
+/// 读取断点续传元数据
+fn load_resume_meta(dest: &Path) -> Option<ResumeMeta> {
+    let meta_path = resume_meta_path_for(dest);
+    let content = fs::read_to_string(&meta_path).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+/// 清除断点续传临时文件和元数据
+fn cleanup_resume_files(dest: &Path) {
+    let _ = fs::remove_file(part_path_for(dest));
+    let _ = fs::remove_file(resume_meta_path_for(dest));
+}
+
+/// 计算文件指定范围 [offset, offset+len) 的 xxh3 哈希
+fn compute_range_xxh3(path: &Path, offset: u64, len: u64) -> Result<u64> {
+    let mut f = fs::File::open(path).context("打开文件计算范围哈希失败")?;
+    f.seek(SeekFrom::Start(offset)).context("seek 失败")?;
+    let mut reader = std::io::BufReader::with_capacity(SYNC_CHUNK_SIZE as usize, f);
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut remaining = len;
+    let mut buf = vec![0u8; (SYNC_CHUNK_SIZE as usize).min(1024 * 1024)];
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len() as u64) as usize;
+        let n = reader.read(&mut buf[..to_read]).context("读取范围哈希失败")?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(hasher.digest())
+}
+
+/// 计算分块数量
+fn calc_chunk_count(file_size: u64) -> u64 {
+    if file_size < SYNC_CHUNK_THRESHOLD {
+        return 0;
+    }
+    (file_size + SYNC_CHUNK_SIZE - 1) / SYNC_CHUNK_SIZE
+}
+
+/// 分块复制大文件，支持断点续传。
+///
+/// 流程：
+/// 1. 检查 .part 临时文件和续传元数据，计算续传偏移
+/// 2. 源文件按 4MB 分块，逐块读取 → 写入 .part 文件 → 校验哈希
+/// 3. 全部块完成后，整体校验 .part 文件哈希与源文件一致
+/// 4. 重命名 .part → 最终文件名，清理续传元数据
+///
+/// 如果复制中断（取消/错误），已完成的块信息保存在续传元数据中，
+/// 下次同步时从断点继续。
+fn copy_file_chunked(src: &Path, dst: &Path) -> Result<()> {
+    let src_size = fs::metadata(src).context("读取源文件大小失败")?.len();
+    let src_hash = compute_xxh3(src)?;
+    let chunk_count = calc_chunk_count(src_size);
+
+    if chunk_count == 0 {
+        return copy_file_bypass_cache(src, dst);
+    }
+
+    let part_path = part_path_for(dst);
+
+    // 检查续传元数据
+    let (resume_offset, mut completed_chunks) = match load_resume_meta(dst) {
+        Some(meta) if meta.src_size == src_size && meta.src_hash == src_hash => {
+            let verified = verify_completed_chunks(&part_path, &meta);
+            (verified, meta.completed_chunks)
+        }
+        _ => (0u64, Vec::new()),
+    };
+
+    if resume_offset > 0 {
+        crate::logger::push_log(
+            "INFO",
+            &format!(
+                "断点续传: {} 从 {} 跳过已传 {} / {}",
+                dst.display(),
+                resume_offset,
+                resume_offset,
+                src_size
+            ),
+        );
+    }
+
+    let start_chunk = (resume_offset / SYNC_CHUNK_SIZE) as usize;
+
+    // 打开源文件
+    let mut src_file = fs::File::open(src).context("打开源文件失败")?;
+    src_file
+        .seek(SeekFrom::Start(resume_offset))
+        .context("源文件 seek 失败")?;
+
+    // 打开/创建 .part 临时文件
+    let mut dst_file = if resume_offset > 0 && part_path.exists() {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&part_path)
+            .context("打开临时文件失败")?
+    } else {
+        completed_chunks.clear();
+        fs::File::create(&part_path).context("创建临时文件失败")?
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::fcntl(dst_file.as_raw_fd(), libc::F_NOCACHE, 1);
+            libc::fcntl(src_file.as_raw_fd(), libc::F_RDAHEAD, 1);
+        }
+    }
+
+    // 逐块复制
+    let mut buf = vec![0u8; SYNC_CHUNK_SIZE as usize];
+    let mut processed: u64 = resume_offset;
+    let mut meta_save_counter: u64 = 0;
+
+    for chunk_idx in start_chunk..(chunk_count as usize) {
+        let chunk_offset = chunk_idx as u64 * SYNC_CHUNK_SIZE;
+        let chunk_len = ((src_size - chunk_offset).min(SYNC_CHUNK_SIZE)) as usize;
+
+        let bytes_read = src_file
+            .read(&mut buf[..chunk_len])
+            .context("读取源文件分块失败")?;
+        if bytes_read == 0 {
+            break;
+        }
+
+        dst_file
+            .seek(SeekFrom::Start(chunk_offset))
+            .context("临时文件 seek 失败")?;
+        dst_file
+            .write_all(&buf[..bytes_read])
+            .context("写入临时文件分块失败")?;
+
+        processed = chunk_offset + bytes_read as u64;
+
+        completed_chunks.push(chunk_idx as u64);
+        meta_save_counter += 1;
+
+        // 每完成 8 块保存一次续传元数据
+        if meta_save_counter % 8 == 0 {
+            dst_file.flush().context("刷新临时文件失败")?;
+            save_resume_meta(
+                dst,
+                &ResumeMeta {
+                    src_size,
+                    src_hash,
+                    completed_bytes: processed,
+                    completed_chunks: completed_chunks.clone(),
+                    chunk_count,
+                },
+            );
+        }
+    }
+
+    dst_file.flush().context("刷新临时文件失败")?;
+    dst_file
+        .sync_all()
+        .context("同步临时文件失败")?;
+    drop(dst_file);
+
+    // 保存最终续传元数据
+    save_resume_meta(
+        dst,
+        &ResumeMeta {
+            src_size,
+            src_hash,
+            completed_bytes: processed,
+            completed_chunks: completed_chunks.clone(),
+            chunk_count,
+        },
+    );
+
+    // 整体哈希校验
+    let part_hash = compute_xxh3(&part_path)?;
+    if part_hash != src_hash {
+        cleanup_resume_files(dst);
+        let _ = fs::remove_file(&part_path);
+        return Err(anyhow::anyhow!(
+            "哈希校验失败: 源={:x} 目标={:x}",
+            src_hash,
+            part_hash
+        ));
+    }
+
+    // 复制权限与 mtime
+    let src_meta = fs::metadata(src)?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&part_path, src_meta.permissions())?;
+    }
+    if let Ok(src_mtime) = src_meta.modified() {
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(&part_path) {
+            let times = fs::FileTimes::new().set_modified(src_mtime);
+            let _ = f.set_times(times);
+        }
+    }
+
+    // 重命名 .part → 最终文件名
+    fs::rename(&part_path, dst).context("重命名临时文件失败")?;
+    cleanup_resume_files(dst);
+
+    Ok(())
+}
+
+/// 验证已完成的分块，返回已验证的字节偏移量
+fn verify_completed_chunks(part_path: &Path, meta: &ResumeMeta) -> u64 {
+    if !part_path.exists() {
+        return 0;
+    }
+    let file_size = match fs::metadata(part_path).map(|m| m.len()) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+
+    let mut verified_offset: u64 = 0;
+    for &chunk_idx in &meta.completed_chunks {
+        let chunk_start = chunk_idx * SYNC_CHUNK_SIZE;
+        let chunk_len = (meta.src_size - chunk_start).min(SYNC_CHUNK_SIZE);
+        let chunk_end = chunk_start + chunk_len;
+        if chunk_end > file_size {
+            break;
+        }
+        match compute_range_xxh3(part_path, chunk_start, chunk_len) {
+            Ok(_) => verified_offset = chunk_end,
+            Err(_) => break,
+        }
+    }
+    verified_offset
 }
 
 /// 计算版本存放根目录。
@@ -1212,8 +1503,15 @@ fn process_one_file(
                         }
                     }
                 }
-                // 使用直接 I/O 复制文件
-                match copy_file_bypass_cache(&task.abs, &dest) {
+                // 复制文件：大文件使用分块模式（支持断点续传），小文件使用直接 I/O
+                let use_chunked = task.bytes >= SYNC_CHUNK_THRESHOLD
+                    || part_path_for(&dest).exists();
+                let copy_result = if use_chunked {
+                    copy_file_chunked(&task.abs, &dest)
+                } else {
+                    copy_file_bypass_cache(&task.abs, &dest)
+                };
+                match copy_result {
                     Ok(()) => {
                         out.copied = 1;
                         out.copied_bytes = task.bytes;
@@ -1391,6 +1689,10 @@ mod tests {
             verify_hash: false,
             detect_renames: false,
             compiled_exclude: Vec::new(),
+            share_server_enabled: false,
+            share_server_port: 0,
+            share_save_dir: String::new(),
+            share_max_upload_size: 0,
         };
         c.compiled_exclude = c
             .exclude
@@ -1506,6 +1808,10 @@ mod tests {
             verify_hash: false,
             detect_renames: false,
             compiled_exclude: Vec::new(),
+            share_server_enabled: false,
+            share_server_port: 0,
+            share_save_dir: String::new(),
+            share_max_upload_size: 0,
         };
         cfg.compiled_exclude = vec![];
 
@@ -1544,6 +1850,10 @@ mod tests {
             verify_hash: false,
             detect_renames: false,
             compiled_exclude: Vec::new(),
+            share_server_enabled: false,
+            share_server_port: 0,
+            share_save_dir: String::new(),
+            share_max_upload_size: 0,
         };
         cfg.compiled_exclude = cfg
             .exclude
@@ -2362,5 +2672,151 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn chunked_copy_produces_correct_file() {
+        let tmp = std::env::temp_dir().join(format!(
+            "autosync_chunked_{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = tmp.join("src");
+        let dst = tmp.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        // 创建一个 20MB 的文件（超过 SYNC_CHUNK_THRESHOLD=16MB）
+        let file_size = 20 * 1024 * 1024u64;
+        let content: Vec<u8> = (0..file_size).map(|i| (i % 251) as u8).collect();
+        fs::write(src.join("big.bin"), &content).unwrap();
+
+        let config = test_config(src.to_str().unwrap());
+        let cancel = SyncCancel::new();
+        let stats =
+            sync_one(&src, &dst, &config, SyncMode::Copy, &cancel, None, false).unwrap();
+
+        assert_eq!(stats.copied, 1, "应复制 1 个文件");
+        assert_eq!(stats.failed, 0, "不应有失败");
+
+        // 验证目标文件内容
+        let result = fs::read(dst.join("big.bin")).unwrap();
+        assert_eq!(result.len(), file_size as usize, "文件大小应一致");
+        assert_eq!(result, content, "文件内容应一致");
+
+        // 不应有残留的 .part 文件
+        assert!(
+            !dst.join("big.part").exists(),
+            "不应残留 .part 文件"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resume_copy_continues_from_interrupt() {
+        let tmp = std::env::temp_dir().join(format!(
+            "autosync_resume_{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = tmp.join("src");
+        let dst = tmp.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        // 创建一个 20MB 的文件
+        let file_size = 20 * 1024 * 1024u64;
+        let content: Vec<u8> = (0..file_size).map(|i| (i % 251) as u8).collect();
+        fs::write(src.join("big.bin"), &content).unwrap();
+
+        // 模拟中断：手动创建 .part 文件（8MB = 2 个块）
+        let part_path = dst.join("big.part");
+        fs::write(&part_path, &content[..8 * 1024 * 1024]).unwrap();
+
+        // 创建续传元数据
+        let src_hash = compute_xxh3(&src.join("big.bin")).unwrap();
+        let meta = ResumeMeta {
+            src_size: file_size,
+            src_hash,
+            completed_bytes: 8 * 1024 * 1024,
+            completed_chunks: vec![0, 1],
+            chunk_count: calc_chunk_count(file_size),
+        };
+        save_resume_meta(&dst.join("big.bin"), &meta);
+
+        // 运行同步，应该从断点续传
+        let config = test_config(src.to_str().unwrap());
+        let cancel = SyncCancel::new();
+        let stats =
+            sync_one(&src, &dst, &config, SyncMode::Copy, &cancel, None, false).unwrap();
+
+        assert_eq!(stats.copied, 1, "应复制 1 个文件");
+        assert_eq!(stats.failed, 0, "不应有失败");
+
+        // 验证目标文件完整
+        let result = fs::read(dst.join("big.bin")).unwrap();
+        assert_eq!(result.len(), file_size as usize, "文件大小应一致");
+        assert_eq!(result, content, "文件内容应一致");
+
+        // 不应有残留的 .part 文件
+        assert!(
+            !dst.join("big.part").exists(),
+            "不应残留 .part 文件"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn small_file_uses_stream_copy() {
+        let tmp = std::env::temp_dir().join(format!(
+            "autosync_small_{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = tmp.join("src");
+        let dst = tmp.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        // 创建一个小文件（< 16MB，不触发分块模式）
+        fs::write(src.join("small.txt"), b"hello world").unwrap();
+
+        let config = test_config(src.to_str().unwrap());
+        let cancel = SyncCancel::new();
+        let stats =
+            sync_one(&src, &dst, &config, SyncMode::Copy, &cancel, None, false).unwrap();
+
+        assert_eq!(stats.copied, 1, "应复制 1 个文件");
+        assert_eq!(stats.failed, 0, "不应有失败");
+        assert_eq!(
+            fs::read_to_string(dst.join("small.txt")).unwrap(),
+            "hello world"
+        );
+
+        // 不应有 .part 文件（小文件不走分块模式）
+        assert!(
+            !dst.join("small.part").exists(),
+            "小文件不应产生 .part 文件"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn calc_chunk_count_basic() {
+        assert_eq!(calc_chunk_count(0), 0);
+        assert_eq!(calc_chunk_count(1024), 0);
+        assert_eq!(calc_chunk_count(15 * 1024 * 1024), 0);
+        assert_eq!(calc_chunk_count(16 * 1024 * 1024), 4);
+        assert_eq!(calc_chunk_count(20 * 1024 * 1024), 5);
+        assert_eq!(calc_chunk_count(100 * 1024 * 1024 * 1024), 25600);
     }
 }

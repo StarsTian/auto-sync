@@ -6,10 +6,12 @@ mod app;
 mod cli;
 mod config;
 mod logger;
+mod share;
 mod space_scanner;
 mod sync_db;
 mod sync_engine;
 mod transfer;
+mod updater;
 mod volume_monitor;
 
 /// 命令行顶层参数

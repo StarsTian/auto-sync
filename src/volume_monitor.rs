@@ -2,7 +2,7 @@
 
 #[cfg(not(target_os = "macos"))]
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -19,6 +19,10 @@ pub struct VolumeInfo {
     pub path: PathBuf,
     /// 是否为可移动介质提示
     pub is_removable_hint: bool,
+    /// 可用磁盘空间（字节），None 表示无法获取
+    pub available_space: Option<u64>,
+    /// 总磁盘空间（字节），None 表示无法获取
+    pub total_space: Option<u64>,
 }
 
 /// 列出当前所有可用卷
@@ -39,7 +43,6 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn list_volumes_unix() -> Vec<VolumeInfo> {
-    // macOS 列出 /Volumes，Linux 列出 /media
     let base = if cfg!(target_os = "macos") {
         PathBuf::from("/Volumes")
     } else {
@@ -52,15 +55,38 @@ fn list_volumes_unix() -> Vec<VolumeInfo> {
             let path = entry.path();
             if path.is_dir() {
                 let name = entry.file_name().to_string_lossy().to_string();
+                let (available_space, total_space) = get_disk_space(&path);
                 volumes.push(VolumeInfo {
                     name,
                     path,
                     is_removable_hint: false,
+                    available_space,
+                    total_space,
                 });
             }
         }
     }
     volumes
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn get_disk_space(path: &Path) -> (Option<u64>, Option<u64>) {
+    use std::ffi::CString;
+    unsafe {
+        let c_path = match CString::new(path.to_string_lossy().as_bytes()) {
+            Ok(p) => p,
+            Err(_) => return (None, None),
+        };
+        let mut stat: libc::statfs = std::mem::zeroed();
+        if libc::statfs(c_path.as_ptr(), &mut stat) == 0 {
+            let block_size = stat.f_bsize as u64;
+            let available = stat.f_bavail as u64 * block_size;
+            let total = stat.f_blocks as u64 * block_size;
+            (Some(available), Some(total))
+        } else {
+            (None, None)
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -75,15 +101,36 @@ fn list_volumes_windows() -> Vec<VolumeInfo> {
                 let letter = (b'A' + i as u8) as char;
                 let name = format!("{}:", letter);
                 let path = PathBuf::from(format!("{}:\\", letter));
+                let (available_space, total_space) = get_disk_space_windows(&path);
                 volumes.push(VolumeInfo {
                     name,
                     path,
                     is_removable_hint: false,
+                    available_space,
+                    total_space,
                 });
             }
         }
     }
     volumes
+}
+
+#[cfg(windows)]
+fn get_disk_space_windows(path: &Path) -> (Option<u64>, Option<u64>) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut free_bytes: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let _ = windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            windows::core::PCWSTR(wide.as_ptr()),
+            Some(&mut free_bytes),
+            Some(&mut total_bytes),
+            None,
+        );
+        (Some(free_bytes), Some(total_bytes))
+    }
 }
 
 /// 卷挂载监听器

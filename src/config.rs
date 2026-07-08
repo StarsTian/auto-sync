@@ -60,11 +60,48 @@ pub struct Config {
     /// 预编译的 glob 排除规则，避免每次检查时重复编译。
     #[serde(skip)]
     pub compiled_exclude: Vec<glob::Pattern>,
+    // ===== 链接分享模块配置 =====
+    /// 是否在启动时自动开启分享服务
+    #[serde(default)]
+    pub share_server_enabled: bool,
+    /// 分享服务监听端口（0 = 随机）
+    #[serde(default)]
+    pub share_server_port: u16,
+    /// 上传收件箱默认保存目录
+    #[serde(default = "default_share_dir")]
+    pub share_save_dir: String,
+    /// 单文件上传大小上限（字节），默认 10GB
+    #[serde(default = "default_max_upload_size")]
+    pub share_max_upload_size: u64,
+    /// 是否启用定时同步
+    #[serde(default)]
+    pub scheduled_sync_enabled: bool,
+    /// 定时同步间隔（分钟），默认 60 分钟
+    #[serde(default = "default_scheduled_sync_interval")]
+    pub scheduled_sync_interval_min: u64,
+}
+
+/// `share_save_dir` 字段默认值
+fn default_share_dir() -> String {
+    dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .map(|d| d.join("AutoSync_Share").display().to_string())
+        .unwrap_or_default()
+}
+
+/// `share_max_upload_size` 字段默认值：10 GB
+fn default_max_upload_size() -> u64 {
+    10 * 1024 * 1024 * 1024
 }
 
 /// `versioning_keep` 字段的默认值
 fn default_versioning_keep() -> u32 {
     5
+}
+
+/// `scheduled_sync_interval_min` 字段的默认值
+fn default_scheduled_sync_interval() -> u64 {
+    60
 }
 
 /// 常用排除预设，用户在 GUI 中一键添加。
@@ -129,6 +166,12 @@ impl Default for Config {
             verify_hash: false,
             detect_renames: false,
             compiled_exclude: Vec::new(),
+            share_server_enabled: false,
+            share_server_port: 0,
+            share_save_dir: default_share_dir(),
+            share_max_upload_size: default_max_upload_size(),
+            scheduled_sync_enabled: false,
+            scheduled_sync_interval_min: default_scheduled_sync_interval(),
         }
     }
 }

@@ -19,6 +19,7 @@ use crate::volume_monitor::{list_volumes, VolumeInfo, VolumeWatcher};
 mod config_page;
 mod logs_page;
 mod overview_page;
+mod share_page;
 mod space_cleaner_page;
 mod sync_page;
 mod theme;
@@ -34,6 +35,7 @@ enum Tab {
     Logs,
     SpaceCleaner,
     Transfer,
+    Share,
 }
 
 /// 空间清理扫描类型
@@ -49,6 +51,25 @@ enum SpaceScanKind {
 enum SpaceScanResult {
     Folders(Vec<space_scanner::FolderSize>),
     Files(Vec<space_scanner::LargeFile>),
+}
+
+/// 同步历史记录条目
+#[derive(Debug, Clone)]
+struct SyncHistoryEntry {
+    time: String,
+    copied: u64,
+    skipped: u64,
+    failed: u64,
+    copied_bytes: u64,
+    cancelled: bool,
+    targets: Vec<String>,
+}
+
+/// 定时同步状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduledSyncState {
+    Idle,
+    Running,
 }
 
 /// GUI 主应用，持有所有跨页面共享状态
@@ -100,6 +121,22 @@ pub struct AutosyncApp {
     sync_processed: u64,
     /// 本次同步的失败列表
     sync_log: Vec<String>,
+    /// 同步开始时间（用于计算速度和 ETA）
+    sync_start_time: Option<Instant>,
+    /// 同步开始时的已处理数（用于计算增量速度）
+    sync_start_processed: u64,
+    /// 同步速度（文件/秒）
+    sync_speed: f64,
+    /// 预估剩余时间（秒）
+    sync_eta_secs: Option<u64>,
+    /// 同步历史记录（最近 20 条）
+    sync_history: Vec<SyncHistoryEntry>,
+
+    /// 定时同步状态
+    #[allow(dead_code)]
+    scheduled_sync_state: ScheduledSyncState,
+    /// 上次定时同步触发时间
+    last_scheduled_sync: Option<Instant>,
 
     // 配置页表单状态
     form_source: String,
@@ -125,6 +162,10 @@ pub struct AutosyncApp {
     form_verify_hash: bool,
     /// 是否启用重命名检测
     form_detect_renames: bool,
+    /// 是否启用定时同步
+    form_scheduled_sync_enabled: bool,
+    /// 定时同步间隔（分钟）
+    form_scheduled_sync_interval_min: u64,
     /// 保存提示信息
     form_message: String,
 
@@ -259,6 +300,84 @@ pub struct AutosyncApp {
     transfer_server_cancel: Option<SyncCancel>,
     /// 后台启动结果接收端
     transfer_server_start_rx: Option<crossbeam_channel::Receiver<std::result::Result<ServerStartResult, String>>>,
+
+    // ===== 多模式传输 =====
+    /// 当前连接模式
+    transfer_mode: crate::transfer::ConnectionMode,
+    /// iroh 接收服务句柄
+    transfer_iroh_handle: Option<crate::transfer::IrohTransferHandle>,
+    /// 本机 iroh EndpointId（iroh 服务启动后获得）
+    transfer_iroh_endpoint_id: String,
+    /// iroh 对端 EndpointId 输入框
+    transfer_iroh_target_id: String,
+    /// iroh 对端设备名输入框
+    transfer_iroh_target_name: String,
+    /// NetBird 对端 overlay IP 输入框
+    transfer_netbird_target_ip: String,
+    /// NetBird 对端设备名输入框
+    transfer_netbird_target_name: String,
+    /// NetBird 对端端口输入框
+    transfer_netbird_target_port: String,
+    /// iroh 接收服务启动结果接收端（返回 endpoint_id + handle 或错误）
+    transfer_iroh_start_rx: Option<
+        crossbeam_channel::Receiver<
+            std::result::Result<(String, crate::transfer::IrohTransferHandle), String>,
+        >,
+    >,
+
+    // 自更新检查状态
+    /// 更新检查结果接收端
+    update_check_rx: Option<crossbeam_channel::Receiver<Result<crate::updater::UpdateStatus, String>>>,
+    /// 更新检查结果缓存
+    update_status: Option<Result<crate::updater::UpdateStatus, String>>,
+    /// 上次检查更新的时间
+    last_update_check: Option<Instant>,
+    /// 下载进度接收端
+    update_download_rx: Option<crossbeam_channel::Receiver<crate::updater::DownloadProgress>>,
+    /// 下载进度：已下载字节 / 总字节
+    update_download_progress: Option<(u64, u64)>,
+    /// 下载完成后的文件路径
+    update_download_path: Option<PathBuf>,
+    /// 下载失败信息
+    update_download_error: Option<String>,
+
+    // ===== 链接分享模块状态 =====
+    /// 分享服务是否运行中
+    share_server_running: bool,
+    /// 分享服务是否启动中
+    share_server_starting: bool,
+    /// 分享服务停止信号发送端
+    share_server_stop: Option<crate::share::ShareStopTx>,
+    /// 分享服务监听端口
+    share_server_port: u16,
+    /// 分享管理器
+    share_manager: Option<crate::share::ShareManager>,
+    /// 本机 IP 地址列表（供生成链接）
+    share_local_ips: Vec<String>,
+    /// 选中的 IP 索引
+    share_selected_ip: usize,
+    /// 分享列表缓存（UI 层缓存，避免每帧加锁）
+    share_list_cache: Vec<crate::share::ShareRecord>,
+    /// 创建分享表单：路径
+    share_form_path: String,
+    /// 创建分享表单：类型（0=文件下载 1=目录下载 2=上传收件箱）
+    share_form_kind: u8,
+    /// 创建分享表单：过期预设
+    share_form_expire: crate::share::ShareExpirePreset,
+    /// 创建分享表单：最大下载次数（空=不限）
+    share_form_max_downloads: String,
+    /// 创建分享表单：备注标签
+    share_form_label: String,
+    /// 创建分享表单：访问密码（空=无密码）
+    share_form_password: String,
+    /// 创建分享表单：端口（启动服务时用）
+    share_form_port: String,
+    /// 最近生成的链接 token（用于突出展示）
+    share_last_token: Option<String>,
+    /// 操作消息（创建/删除等反馈）
+    share_message: String,
+    /// 启动结果接收端
+    share_start_rx: Option<crossbeam_channel::Receiver<std::result::Result<(u16, crate::share::ShareStopTx), String>>>,
 }
 
 /// 接收服务后台启动成功后回传的资源
@@ -401,6 +520,7 @@ impl AutosyncApp {
         };
         let sync_targets = config.targets.iter().map(|t| (t.clone(), true)).collect();
         let space_scan_root = config.source.clone();
+        let share_form_port = config.share_server_port.to_string();
         Self {
             form_source: config.source.clone(),
             form_targets: config.targets.join("\n"),
@@ -415,6 +535,8 @@ impl AutosyncApp {
             form_parallel_workers: config.parallel_workers,
             form_verify_hash: config.verify_hash,
             form_detect_renames: config.detect_renames,
+            form_scheduled_sync_enabled: config.scheduled_sync_enabled,
+            form_scheduled_sync_interval_min: config.scheduled_sync_interval_min,
             volumes: list_volumes(),
             config,
             config_missing,
@@ -437,6 +559,13 @@ impl AutosyncApp {
             sync_total: 0,
             sync_processed: 0,
             sync_log: Vec::new(),
+            sync_start_time: None,
+            sync_start_processed: 0,
+            sync_speed: 0.0,
+            sync_eta_secs: None,
+            sync_history: Vec::new(),
+            scheduled_sync_state: ScheduledSyncState::Idle,
+            last_scheduled_sync: None,
             form_message: String::new(),
             log_filter: "INFO".to_string(),
             log_search: String::new(),
@@ -506,6 +635,40 @@ impl AutosyncApp {
             transfer_server_result_tx: None,
             transfer_server_cancel: None,
             transfer_server_start_rx: None,
+            transfer_mode: crate::transfer::ConnectionMode::Local,
+            transfer_iroh_handle: None,
+            transfer_iroh_endpoint_id: String::new(),
+            transfer_iroh_target_id: String::new(),
+            transfer_iroh_target_name: String::new(),
+            transfer_netbird_target_ip: String::new(),
+            transfer_netbird_target_name: String::new(),
+            transfer_netbird_target_port: "0".to_string(),
+            transfer_iroh_start_rx: None,
+            update_check_rx: None,
+            update_status: None,
+            last_update_check: None,
+            update_download_rx: None,
+            update_download_progress: None,
+            update_download_path: None,
+            update_download_error: None,
+            share_server_running: false,
+            share_server_starting: false,
+            share_server_stop: None,
+            share_server_port: 0,
+            share_manager: None,
+            share_local_ips: crate::share::store::list_local_ipv4_addresses(),
+            share_selected_ip: 0,
+            share_list_cache: Vec::new(),
+            share_form_path: String::new(),
+            share_form_kind: 0,
+            share_form_expire: crate::share::ShareExpirePreset::Never,
+            share_form_max_downloads: String::new(),
+            share_form_label: String::new(),
+            share_form_password: String::new(),
+            share_form_port: share_form_port,
+            share_last_token: None,
+            share_message: String::new(),
+            share_start_rx: None,
         }
     }
 
@@ -574,6 +737,26 @@ impl AutosyncApp {
                 self.sync_processed = p.processed;
             }
         }
+        // 计算同步速度和 ETA
+        if self.sync_running {
+            if self.sync_start_time.is_none() {
+                self.sync_start_time = Some(Instant::now());
+                self.sync_start_processed = self.sync_processed;
+            }
+            if let Some(start) = self.sync_start_time {
+                let elapsed = start.elapsed().as_secs_f64();
+                if elapsed > 0.5 {
+                    let processed = self.sync_processed.saturating_sub(self.sync_start_processed) as f64;
+                    self.sync_speed = processed / elapsed;
+                    let remaining = self.sync_total.saturating_sub(self.sync_processed);
+                    if self.sync_speed > 0.0 {
+                        self.sync_eta_secs = Some((remaining as f64 / self.sync_speed) as u64);
+                    } else {
+                        self.sync_eta_secs = None;
+                    }
+                }
+            }
+        }
         if let Some(rx) = &self.sync_result_rx {
             if let Ok(stats) = rx.try_recv() {
                 self.sync_running = false;
@@ -583,12 +766,11 @@ impl AutosyncApp {
                     .iter()
                     .map(|(p, e)| format!("{} - {}", p.display(), e))
                     .collect();
-                // 与 log_buffer 一致，截断到 1000 条，避免海量失败项卡死 UI 渲染
                 if self.sync_log.len() > MAX_FAILURES {
                     self.sync_log.truncate(MAX_FAILURES);
                 }
-                self.last_sync_time =
-                    Some(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+                let sync_time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                self.last_sync_time = Some(sync_time.clone());
                 let mode_label = if self.sync_mode == SyncMode::Move { "移动" } else { "复制" };
                 let summary = if stats.cancelled {
                     format!(
@@ -603,10 +785,27 @@ impl AutosyncApp {
                 };
                 let level = if stats.cancelled { "WARN" } else { "INFO" };
                 logger::push_log(level, &summary);
+                // 保存到同步历史
+                let entry = SyncHistoryEntry {
+                    time: sync_time,
+                    copied: stats.copied,
+                    skipped: stats.skipped,
+                    failed: stats.failed,
+                    copied_bytes: stats.copied_bytes,
+                    cancelled: stats.cancelled,
+                    targets: self.sync_targets.iter().filter(|(_, c)| *c).map(|(n, _)| n.clone()).collect(),
+                };
+                self.sync_history.push(entry);
+                if self.sync_history.len() > 20 {
+                    self.sync_history.remove(0);
+                }
                 self.sync_stats = Some(stats);
                 self.sync_progress_rx = None;
                 self.sync_result_rx = None;
                 self.sync_cancel = None;
+                self.sync_start_time = None;
+                self.sync_speed = 0.0;
+                self.sync_eta_secs = None;
             }
         }
     }
@@ -768,6 +967,9 @@ impl AutosyncApp {
         self.sync_current.clear();
         self.sync_log.clear();
         self.sync_stats = None;
+        self.sync_start_time = None;
+        self.sync_speed = 0.0;
+        self.sync_eta_secs = None;
 
         let config = self.config.clone();
         let mode = self.sync_mode;
@@ -1167,11 +1369,30 @@ impl AutosyncApp {
 
     // ===== 局域网传输方法 =====
 
-    /// 启动接收服务 + mDNS 发现（后台线程执行网络初始化，不阻塞主线程）
+    /// 启动接收服务（根据当前连接模式分发）
     fn start_transfer_server(&mut self) {
         if self.transfer_server_running || self.transfer_server_starting {
             return;
         }
+        // 根据连接模式选择启动逻辑
+        match self.transfer_mode {
+            crate::transfer::ConnectionMode::Local => {
+                // 局域网 mDNS + TCP 直连
+                self.start_local_transfer_server();
+            }
+            crate::transfer::ConnectionMode::Iroh => {
+                self.start_iroh_transfer_server();
+            }
+            crate::transfer::ConnectionMode::NetBird => {
+                // NetBird 模式下接收服务复用局域网 TCP server（监听 0.0.0.0）
+                // 因为 NetBird 隧道对应用层透明，TCP 连接通过 overlay IP 路由
+                self.start_local_transfer_server();
+            }
+        }
+    }
+
+    /// 启动局域网 TCP 接收服务 + mDNS 发现（后台线程执行网络初始化，不阻塞主线程）
+    fn start_local_transfer_server(&mut self) {
         let save_dir = PathBuf::from(&self.transfer_save_dir);
         let device_name = self.transfer_device_name.clone();
         // 接收服务的 progress/result channel：主线程持有 rx，服务线程持有 tx
@@ -1185,6 +1406,7 @@ impl AutosyncApp {
             crossbeam_channel::bounded::<std::result::Result<ServerStartResult, String>>(1);
 
         self.transfer_server_starting = true;
+        self.transfer_iroh_start_rx = None;
         self.transfer_server_start_rx = Some(start_rx);
         self.transfer_server_progress_tx = Some(progress_tx.clone());
         self.transfer_server_result_tx = Some(result_tx.clone());
@@ -1226,18 +1448,78 @@ impl AutosyncApp {
         logger::push_log("INFO", "正在启动接收服务...");
     }
 
-    /// 停止接收服务 + mDNS 发现
+    /// 启动 iroh P2P 接收服务
+    fn start_iroh_transfer_server(&mut self) {
+        let save_dir = PathBuf::from(&self.transfer_save_dir);
+        let device_name = self.transfer_device_name.clone();
+        let (progress_tx, progress_rx) =
+            crossbeam_channel::bounded::<crate::transfer::TransferProgress>(64);
+        let (result_tx, result_rx) =
+            crossbeam_channel::bounded::<crate::transfer::TransferStats>(8);
+        let cancel = SyncCancel::new();
+        // iroh 启动结果 channel：后台线程 -> 主线程（返回 endpoint_id + handle 或错误）
+        let (start_tx, start_rx) = crossbeam_channel::bounded::<
+            std::result::Result<(String, crate::transfer::IrohTransferHandle), String>,
+        >(1);
+
+        self.transfer_server_starting = true;
+        self.transfer_server_start_rx = None; // iroh 模式不用 ServerStartResult
+        self.transfer_iroh_start_rx = Some(start_rx);
+        self.transfer_server_progress_tx = Some(progress_tx.clone());
+        self.transfer_server_result_tx = Some(result_tx.clone());
+        self.transfer_receive_progress_rx = Some(progress_rx);
+        self.transfer_receive_result_rx = Some(result_rx);
+        self.transfer_server_cancel = Some(cancel.clone());
+
+        std::thread::Builder::new()
+            .name("iroh-server-start".to_string())
+            .spawn(move || {
+                let result = crate::transfer::start_iroh_server(
+                    device_name,
+                    save_dir,
+                    progress_tx,
+                    result_tx,
+                    cancel,
+                );
+                match result {
+                    Ok(r) => {
+                        let _ = start_tx.send(Ok((r.endpoint_id, r.handle)));
+                    }
+                    Err(e) => {
+                        let _ = start_tx.send(Err(e.to_string()));
+                    }
+                }
+            })
+            .ok();
+
+        logger::push_log("INFO", "正在启动 iroh P2P 接收服务...");
+    }
+
+    /// 停止接收服务（根据连接模式清理对应资源）
     fn stop_transfer_server(&mut self) {
+        // 先发送取消信号，让正在进行的传输保存续传进度
+        if let Some(cancel) = &self.transfer_server_cancel {
+            cancel.cancel();
+        }
+        // 清理所有模式的 handle（无论当前是什么模式）
         if let Some(mut h) = self.transfer_server_stop.take() {
             h.stop();
         }
-        self.transfer_discovery = None; // drop 触发停止
+        if let Some(mut h) = self.transfer_iroh_handle.take() {
+            h.stop();
+        }
+        self.transfer_discovery = None;
+        self.transfer_iroh_endpoint_id.clear();
+
+        // 公共清理
         self.transfer_server_cancel = None;
         self.transfer_server_progress_tx = None;
         self.transfer_server_result_tx = None;
         self.transfer_receive_progress_rx = None;
         self.transfer_receive_result_rx = None;
-        self.transfer_server_start_rx = None; // 丢弃启动结果 channel，后台线程的 send 将失败
+        self.transfer_server_start_rx = None;
+        self.transfer_iroh_start_rx = None;
+        self.transfer_device_rx = None;
         self.transfer_server_running = false;
         self.transfer_server_starting = false;
         self.transfer_server_port = 0;
@@ -1246,11 +1528,26 @@ impl AutosyncApp {
         logger::push_log("INFO", "接收服务已停止");
     }
 
-    /// 启动发送：连接选中的目标设备，发送选中的文件
+    /// 启动发送（根据当前连接模式分发）
     fn start_send(&mut self) {
         if self.transfer_sending {
             return;
         }
+        match self.transfer_mode {
+            crate::transfer::ConnectionMode::Local => {
+                self.start_local_send();
+            }
+            crate::transfer::ConnectionMode::Iroh => {
+                self.start_iroh_send();
+            }
+            crate::transfer::ConnectionMode::NetBird => {
+                self.start_netbird_send();
+            }
+        }
+    }
+
+    /// 局域网发送：连接选中的目标设备，发送选中的文件
+    fn start_local_send(&mut self) {
         let target = match self.transfer_selected_device.and_then(|i| self.transfer_devices.get(i).cloned()) {
             Some(t) => t,
             None => {
@@ -1284,6 +1581,88 @@ impl AutosyncApp {
         logger::push_log("INFO", "开始发送文件");
     }
 
+    /// iroh P2P 发送：连接对端 EndpointId，发送选中的文件
+    fn start_iroh_send(&mut self) {
+        let target_id = self.transfer_iroh_target_id.trim().to_string();
+        let target_name = if self.transfer_iroh_target_name.trim().is_empty() {
+            "iroh-device".to_string()
+        } else {
+            self.transfer_iroh_target_name.trim().to_string()
+        };
+        if target_id.is_empty() {
+            logger::push_log("WARN", "未输入对端 EndpointId");
+            return;
+        }
+        if self.transfer_selected_files.is_empty() {
+            logger::push_log("WARN", "未选择待发送文件");
+            return;
+        }
+        let (progress_tx, progress_rx) =
+            crossbeam_channel::bounded::<crate::transfer::TransferProgress>(64);
+        let (result_tx, result_rx) =
+            crossbeam_channel::bounded::<crate::transfer::TransferStats>(8);
+        let cancel = SyncCancel::new();
+        let files = self.transfer_selected_files.clone();
+
+        self.transfer_sending = true;
+        self.transfer_current.clear();
+        self.transfer_processed_bytes = 0;
+        self.transfer_total_bytes = 0;
+        self.transfer_counts = (0, 0, files.len() as u64);
+        self.transfer_log.clear();
+        self.transfer_stats = None;
+        self.transfer_progress_rx = Some(progress_rx);
+        self.transfer_result_rx = Some(result_rx);
+        self.transfer_cancel = Some(cancel.clone());
+
+        crate::transfer::start_iroh_send(target_id, target_name, files, progress_tx, result_tx, cancel);
+        logger::push_log("INFO", "开始通过 iroh 发送文件");
+    }
+
+    /// NetBird 发送：连接对端 overlay IP，发送选中的文件
+    fn start_netbird_send(&mut self) {
+        let ip = self.transfer_netbird_target_ip.trim().to_string();
+        let name = if self.transfer_netbird_target_name.trim().is_empty() {
+            "netbird-device".to_string()
+        } else {
+            self.transfer_netbird_target_name.trim().to_string()
+        };
+        let port: u16 = self.transfer_netbird_target_port.trim().parse().unwrap_or(0);
+        if ip.is_empty() || port == 0 {
+            logger::push_log("WARN", "未输入有效的对端 IP 或端口");
+            return;
+        }
+        if self.transfer_selected_files.is_empty() {
+            logger::push_log("WARN", "未选择待发送文件");
+            return;
+        }
+        let target = crate::transfer::NetbirdDevice {
+            name,
+            overlay_ip: ip,
+            port,
+        };
+        let (progress_tx, progress_rx) =
+            crossbeam_channel::bounded::<crate::transfer::TransferProgress>(64);
+        let (result_tx, result_rx) =
+            crossbeam_channel::bounded::<crate::transfer::TransferStats>(8);
+        let cancel = SyncCancel::new();
+        let files = self.transfer_selected_files.clone();
+
+        self.transfer_sending = true;
+        self.transfer_current.clear();
+        self.transfer_processed_bytes = 0;
+        self.transfer_total_bytes = 0;
+        self.transfer_counts = (0, 0, files.len() as u64);
+        self.transfer_log.clear();
+        self.transfer_stats = None;
+        self.transfer_progress_rx = Some(progress_rx);
+        self.transfer_result_rx = Some(result_rx);
+        self.transfer_cancel = Some(cancel.clone());
+
+        crate::transfer::start_netbird_send(target, files, progress_tx, result_tx, cancel);
+        logger::push_log("INFO", "开始通过 NetBird 发送文件");
+    }
+
     /// 取消发送
     fn cancel_send(&mut self) {
         if let Some(cancel) = &self.transfer_cancel {
@@ -1314,6 +1693,34 @@ impl AutosyncApp {
                 Ok(Err(e)) => {
                     self.transfer_server_starting = false;
                     self.transfer_server_start_rx = None;
+                    self.transfer_server_progress_tx = None;
+                    self.transfer_server_result_tx = None;
+                    self.transfer_receive_progress_rx = None;
+                    self.transfer_receive_result_rx = None;
+                    self.transfer_server_cancel = None;
+                    logger::push_log("ERROR", &e);
+                }
+                Err(_) => {} // 还在启动中
+            }
+        }
+
+        // iroh 接收服务启动结果（endpoint_id + handle 或错误）
+        if let Some(rx) = &self.transfer_iroh_start_rx {
+            match rx.try_recv() {
+                Ok(Ok((endpoint_id, handle))) => {
+                    self.transfer_server_starting = false;
+                    self.transfer_server_running = true;
+                    self.transfer_iroh_endpoint_id = endpoint_id.clone();
+                    self.transfer_iroh_handle = Some(handle);
+                    self.transfer_iroh_start_rx = None;
+                    logger::push_log(
+                        "INFO",
+                        &format!("iroh 接收服务已启动，EndpointId: {}", endpoint_id),
+                    );
+                }
+                Ok(Err(e)) => {
+                    self.transfer_server_starting = false;
+                    self.transfer_iroh_start_rx = None;
                     self.transfer_server_progress_tx = None;
                     self.transfer_server_result_tx = None;
                     self.transfer_receive_progress_rx = None;
@@ -1429,6 +1836,307 @@ impl AutosyncApp {
             }
         }
     }
+
+    /// 轮询更新检查结果
+    fn poll_update_check(&mut self) {
+        if let Some(rx) = &self.update_check_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.update_status = Some(result);
+                self.update_check_rx = None;
+            }
+        }
+        // 轮询下载进度
+        if let Some(rx) = &self.update_download_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(crate::updater::DownloadProgress::Downloading { downloaded, total }) => {
+                        self.update_download_progress = Some((downloaded, total));
+                    }
+                    Ok(crate::updater::DownloadProgress::Completed(path)) => {
+                        self.update_download_progress = None;
+                        self.update_download_path = Some(path);
+                        self.update_download_rx = None;
+                        logger::push_log("INFO", "更新安装包下载完成");
+                        break;
+                    }
+                    Ok(crate::updater::DownloadProgress::Failed(e)) => {
+                        self.update_download_progress = None;
+                        self.update_download_error = Some(e);
+                        self.update_download_rx = None;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    /// 触发一次后台更新检查（24 小时内不重复检查）
+    fn check_for_update(&mut self) {
+        let should_check = match self.last_update_check {
+            None => true,
+            Some(t) => t.elapsed() > Duration::from_secs(86400),
+        };
+        if !should_check || self.update_check_rx.is_some() {
+            return;
+        }
+        self.last_update_check = Some(Instant::now());
+        self.update_check_rx = Some(crate::updater::spawn_update_check());
+    }
+
+    // ===== 链接分享模块方法 =====
+
+    /// 启动分享 HTTP 服务
+    fn start_share_server(&mut self) {
+        if self.share_server_running || self.share_server_starting {
+            return;
+        }
+        // 初始化分享管理器（若未初始化）
+        if self.share_manager.is_none() {
+            let store_path = crate::share::store::default_store_path();
+            match crate::share::ShareManager::load(store_path) {
+                Ok(mgr) => self.share_manager = Some(mgr),
+                Err(e) => {
+                    self.share_message = format!("加载分享记录失败: {e}");
+                    logger::push_log("ERROR", &self.share_message.clone());
+                    return;
+                }
+            }
+        }
+
+        let manager = self.share_manager.clone().unwrap();
+        let port: u16 = self.share_form_port.parse().unwrap_or(0);
+        // 单文件上限用配置；单次请求总上限 = 单文件上限 × 32（允许批量上传，但防 OOM）
+        let max_upload = self.config.share_max_upload_size;
+        let max_total = max_upload.saturating_mul(32);
+
+        let (start_tx, start_rx) =
+            crossbeam_channel::bounded::<std::result::Result<(u16, crate::share::ShareStopTx), String>>(1);
+        self.share_start_rx = Some(start_rx);
+        self.share_server_starting = true;
+
+        std::thread::Builder::new()
+            .name("share-server-start".to_string())
+            .spawn(move || {
+                let result = crate::share::start_share_server(manager, port, max_upload, max_total);
+                let _ = start_tx.send(result.map_err(|e| e.to_string()));
+            })
+            .ok();
+
+        logger::push_log("INFO", "正在启动链接分享服务...");
+    }
+
+    /// 停止分享 HTTP 服务
+    fn stop_share_server(&mut self) {
+        if let Some(tx) = self.share_server_stop.take() {
+            let _ = tx.send(());
+        }
+        self.share_server_running = false;
+        self.share_server_starting = false;
+        self.share_server_port = 0;
+        self.share_start_rx = None;
+        logger::push_log("INFO", "链接分享服务已停止");
+    }
+
+    /// 轮询分享服务启动结果
+    fn poll_share_progress(&mut self) {
+        if let Some(rx) = &self.share_start_rx {
+            match rx.try_recv() {
+                Ok(Ok((port, stop_tx))) => {
+                    self.share_server_starting = false;
+                    self.share_server_running = true;
+                    self.share_server_port = port;
+                    self.share_server_stop = Some(stop_tx);
+                    logger::push_log("INFO", &format!("链接分享服务已启动，端口 {}", port));
+                    self.refresh_share_list();
+                }
+                Ok(Err(e)) => {
+                    self.share_server_starting = false;
+                    self.share_message = format!("启动失败: {e}");
+                    logger::push_log("ERROR", &e);
+                    self.share_start_rx = None;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// 刷新分享列表缓存（从 ShareManager 拉取）
+    fn refresh_share_list(&mut self) {
+        if let Some(mgr) = &self.share_manager {
+            self.share_list_cache = mgr.list();
+        }
+    }
+
+    /// 创建分享
+    fn create_share(&mut self) {
+        let mgr = match self.share_manager.clone() {
+            Some(m) => m,
+            None => {
+                self.share_message = "分享服务未启动".to_string();
+                return;
+            }
+        };
+
+        let path = std::path::PathBuf::from(&self.share_form_path);
+        if path.as_os_str().is_empty() {
+            self.share_message = "请先选择文件或目录".to_string();
+            return;
+        }
+        if !path.exists() {
+            self.share_message = format!("路径不存在: {}", path.display());
+            return;
+        }
+
+        let kind = match self.share_form_kind {
+            0 => {
+                // 文件下载
+                if !path.is_file() {
+                    self.share_message = "请选择文件（非目录）".to_string();
+                    return;
+                }
+                let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+                crate::share::ShareKind::File {
+                    path: path.clone(),
+                    size,
+                    hash: String::new(),
+                }
+            }
+            1 => {
+                // 目录下载
+                if !path.is_dir() {
+                    self.share_message = "请选择目录（非文件）".to_string();
+                    return;
+                }
+                let (file_count, total_size) = count_dir(&path);
+                crate::share::ShareKind::Dir {
+                    path: path.clone(),
+                    file_count,
+                    total_size,
+                }
+            }
+            2 => {
+                // 上传收件箱
+                if !path.is_dir() {
+                    self.share_message = "请选择目录作为上传收件箱".to_string();
+                    return;
+                }
+                crate::share::ShareKind::Upload {
+                    dir: path.clone(),
+                    allow_overwrite: false,
+                }
+            }
+            _ => unreachable!(),
+        };
+
+        let max_downloads = if self.share_form_max_downloads.is_empty() {
+            None
+        } else {
+            self.share_form_max_downloads.parse::<u64>().ok()
+        };
+
+        let password = if self.share_form_password.trim().is_empty() {
+            None
+        } else {
+            Some(self.share_form_password.trim().to_string())
+        };
+
+        match mgr.create_share(
+            kind,
+            self.share_form_expire.to_datetime(),
+            max_downloads,
+            self.share_form_label.clone(),
+            password,
+        ) {
+            Ok(record) => {
+                self.share_last_token = Some(record.token.clone());
+                self.share_message = format!("分享已创建: {}", record.token);
+                self.refresh_share_list();
+                logger::push_log("INFO", &format!("创建分享: {}", record.token));
+            }
+            Err(e) => {
+                self.share_message = format!("创建失败: {e}");
+                logger::push_log("ERROR", &self.share_message.clone());
+            }
+        }
+    }
+
+    /// 删除分享
+    fn delete_share(&mut self, token: String) {
+        if let Some(mgr) = &self.share_manager {
+            match mgr.delete(&token) {
+                Ok(true) => {
+                    self.share_message = format!("已删除: {}", token);
+                    self.refresh_share_list();
+                }
+                Ok(false) => self.share_message = format!("不存在: {}", token),
+                Err(e) => self.share_message = format!("删除失败: {e}"),
+            }
+        }
+    }
+
+    /// 切换分享启用状态
+    fn toggle_share_enabled(&mut self, token: String, enabled: bool) {
+        if let Some(mgr) = &self.share_manager {
+            if let Err(e) = mgr.set_enabled(&token, enabled) {
+                self.share_message = format!("切换失败: {e}");
+            }
+            self.refresh_share_list();
+        }
+    }
+
+    /// 生成完整 URL
+    fn share_url(&self, token: &str, prefix: &str) -> String {
+        let host = self
+            .share_local_ips
+            .get(self.share_selected_ip)
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        format!("http://{}:{}/{}{}", host, self.share_server_port, prefix, token)
+    }
+
+    /// 开始下载更新安装包
+    fn start_update_download(&mut self, asset: crate::updater::DownloadAsset) {
+        self.update_download_progress = Some((0, asset.size));
+        self.update_download_path = None;
+        self.update_download_error = None;
+        self.update_download_rx = Some(crate::updater::spawn_download(asset));
+    }
+
+    /// 检查定时同步：如果启用且间隔已到，自动触发同步
+    fn check_scheduled_sync(&mut self) {
+        if !self.config.scheduled_sync_enabled || self.sync_running {
+            return;
+        }
+        let interval = Duration::from_secs(self.config.scheduled_sync_interval_min * 60);
+        let should_run = match self.last_scheduled_sync {
+            None => true,
+            Some(t) => t.elapsed() >= interval,
+        };
+        if should_run {
+            let targets: Vec<String> = self.config.targets.clone();
+            if !targets.is_empty() {
+                logger::push_log("INFO", "定时同步触发");
+                self.start_sync(targets);
+                self.last_scheduled_sync = Some(Instant::now());
+            }
+        }
+    }
+}
+
+/// 递归统计目录下文件数和总大小
+fn count_dir(path: &std::path::Path) -> (u64, u64) {
+    let mut file_count = 0u64;
+    let mut total_size = 0u64;
+    for entry in walkdir::WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
+        if entry.file_type().is_file() {
+            file_count += 1;
+            if let Ok(meta) = entry.metadata() {
+                total_size += meta.len();
+            }
+        }
+    }
+    (file_count, total_size)
 }
 
 /// 启动 GUI 主窗口
@@ -1459,6 +2167,25 @@ impl eframe::App for AutosyncApp {
         self.poll_space_scan_progress();
         self.poll_space_move_progress();
         self.poll_transfer_progress();
+        self.poll_update_check();
+        self.poll_share_progress();
+        self.check_scheduled_sync();
+
+        // 键盘快捷键：Ctrl+1~7 切换页面
+        let shortcuts = [
+            (egui::Key::Num1, Tab::Overview),
+            (egui::Key::Num2, Tab::Config),
+            (egui::Key::Num3, Tab::Sync),
+            (egui::Key::Num4, Tab::Transfer),
+            (egui::Key::Num5, Tab::Share),
+            (egui::Key::Num6, Tab::SpaceCleaner),
+            (egui::Key::Num7, Tab::Logs),
+        ];
+        for (key, tab) in shortcuts {
+            if ctx.input(|i| i.key_pressed(key)) && ctx.input(|i| i.modifiers.ctrl) {
+                self.current_tab = tab;
+            }
+        }
 
         // 左侧栏：品牌区 + 导航 + 底部状态
         let sidebar_frame = egui::Frame {
@@ -1475,7 +2202,6 @@ impl eframe::App for AutosyncApp {
                 // 品牌区：圆形 icon + 应用名 + 副标题
                 ui.add_space(theme::SP_XS);
                 ui.horizontal(|ui| {
-                    // 主色圆角方块作为 logo 容器
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
                     let rounding = egui::Rounding::same(9.0);
@@ -1507,26 +2233,34 @@ impl eframe::App for AutosyncApp {
                 });
                 ui.add_space(theme::SP_LG);
 
-                // 导航：垂直 Tab 按钮（icon + 文字）
+                // 导航：垂直 Tab 按钮（icon + 文字 + 活动徽标）
                 let tabs = [
-                    (Tab::Overview, "▣", "概览"),
-                    (Tab::Config, "⚙", "配置"),
-                    (Tab::Sync, "⇄", "手动同步"),
-                    (Tab::Logs, "≡", "日志"),
-                    (Tab::SpaceCleaner, "◷", "空间清理"),
-                    (Tab::Transfer, "⇆", "局域网传输"),
+                    (Tab::Overview, "▣", "概览", None),
+                    (Tab::Config, "⚙", "配置", None),
+                    (Tab::Sync, "⇄", "手动同步", if self.sync_running { Some(theme::PRIMARY) } else { None }),
+                    (Tab::Transfer, "⇆", "网络传输", if self.transfer_sending || self.transfer_server_running { Some(theme::SUCCESS) } else { None }),
+                    (Tab::Share, "◈", "链接分享", if self.share_server_running { Some(theme::SUCCESS) } else { None }),
+                    (Tab::SpaceCleaner, "◷", "空间清理", if self.space_scan_running || self.space_move_running { Some(theme::WARN) } else { None }),
+                    (Tab::Logs, "≡", "日志", if !self.log_buffer.is_empty() { Some(theme::ACCENT) } else { None }),
                 ];
-                for (tab, icon, label) in tabs {
-                    if ui_helpers::sidebar_tab_button(ui, self.current_tab == tab, icon, label) {
+                for (tab, icon, label, badge_color) in tabs {
+                    let clicked = ui_helpers::sidebar_tab_button_with_badge(
+                        ui, self.current_tab == tab, icon, label, badge_color,
+                    );
+                    if clicked {
                         self.current_tab = tab;
                     }
                     ui.add_space(theme::SP_XS);
                 }
 
-                // 底部状态区：监听 / 同步进行中
+                // 底部状态区：监听 / 同步进行中 / 定时同步
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     if self.sync_running {
                         ui_helpers::status_pill(ui, "同步中", theme::PRIMARY);
+                        ui.add_space(theme::SP_XS);
+                    }
+                    if self.config.scheduled_sync_enabled {
+                        ui_helpers::status_pill(ui, "定时同步", theme::ACCENT);
                         ui.add_space(theme::SP_XS);
                     }
                     if self.watching {
@@ -1576,6 +2310,7 @@ impl eframe::App for AutosyncApp {
                         Tab::Logs => logs_page::render(ui, self),
                         Tab::SpaceCleaner => space_cleaner_page::render(ui, self),
                         Tab::Transfer => transfer_page::render(ui, self),
+                        Tab::Share => share_page::render(ui, self),
                     });
             });
 

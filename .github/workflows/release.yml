@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+# 自动检测 pre-release：标签包含 alpha/beta/rc 时为预发布版
+env:
+  IS_PRERELEASE: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
+
 jobs:
   build-macos:
     strategy:
@@ -85,7 +89,7 @@ jobs:
       - name: Build
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Package artifact
+      - name: Package EXE artifact
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
@@ -94,16 +98,49 @@ jobs:
           cp "target/x86_64-pc-windows-msvc/release/autosync.exe" "dist/${EXE_NAME}"
           echo "EXE_NAME=${EXE_NAME}" >> "$GITHUB_ENV"
 
-      - name: Upload artifact
+      - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.EXE_NAME }}
           path: dist/${{ env.EXE_NAME }}
 
+      - name: Install WiX Toolset v3
+        shell: pwsh
+        run: |
+          choco install wixtoolset --version=3.14.0 --no-progress -y
+          echo "C:\Program Files (x86)\WiX Toolset v3.14\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install cargo-wix
+        run: cargo install cargo-wix
+
+      - name: Build MSI installer
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          MSI_NAME="AutoSync-${VERSION}-windows-x86_64.msi"
+          mkdir -p dist
+          # 准备 staging 目录
+          mkdir -p target/wix
+          cp "target/x86_64-pc-windows-msvc/release/autosync.exe" "target/wix/autosync.exe"
+          cp "assets/icon.ico" "target/wix/icon.ico"
+          # 生成 MSI
+          cargo wix --no-build -i assets/icon.ico --output "dist/${MSI_NAME}"
+          echo "MSI_NAME=${MSI_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload MSI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.MSI_NAME }}
+          path: dist/${{ env.MSI_NAME }}
+
   release:
     needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -113,25 +150,80 @@ jobs:
       - name: List artifacts
         run: ls -lh artifacts/
 
+      - name: Generate changelog
+        id: changelog
+        run: |
+          # 获取上一个非 pre-release 标签
+          PREV_TAG=$(git tag --sort=-v:refname | grep -vE '(alpha|beta|rc)' | grep -v "^${GITHUB_REF_NAME}$" | head -n1)
+          if [ -z "$PREV_TAG" ]; then
+            PREV_TAG=$(git rev-list --max-parents=0 HEAD | head -c7)
+            echo "No previous tag found, using initial commit: $PREV_TAG"
+          fi
+
+          echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
+
+          # 按 Conventional Commits 分类
+          {
+            echo "changelog<<EOF"
+
+            echo "## AutoSync ${GITHUB_REF_NAME}"
+            echo ""
+
+            # 提取功能
+            FEATS=$(git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --grep="^feat" 2>/dev/null || true)
+            if [ -n "$FEATS" ]; then
+              echo "### 新功能"
+              echo "$FEATS"
+              echo ""
+            fi
+
+            # 提取修复
+            FIXES=$(git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --grep="^fix" 2>/dev/null || true)
+            if [ -n "$FIXES" ]; then
+              echo "### 修复"
+              echo "$FIXES"
+              echo ""
+            fi
+
+            # 提取破坏性变更
+            BREAKS=$(git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --grep="break" 2>/dev/null || true)
+            if [ -n "$BREAKS" ]; then
+              echo "### 破坏性变更"
+              echo "$BREAKS"
+              echo ""
+            fi
+
+            # 其他变更
+            OTHER=$(git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --no-grep="^feat" --no-grep="^fix" --no-grep="break" --invert-grep 2>/dev/null || true)
+            if [ -n "$OTHER" ]; then
+              echo "### 其他变更"
+              echo "$OTHER"
+              echo ""
+            fi
+
+            echo "### 下载"
+            echo ""
+            echo "| 平台 | 文件 |"
+            echo "|------|------|"
+            echo "| macOS (Apple Silicon) | \`AutoSync-*-macos-arm64.dmg\` |"
+            echo "| macOS (Intel) | \`AutoSync-*-macos-x86_64.dmg\` |"
+            echo "| Windows (x86_64 MSI) | \`AutoSync-*-windows-x86_64.msi\` |"
+            echo "| Windows (x86_64 EXE) | \`AutoSync-*-windows-x86_64.exe\` |"
+            echo ""
+            echo "### 使用方式"
+            echo ""
+            echo "- **macOS**: 下载 \`.dmg\` 文件，双击打开后拖拽 AutoSync 到应用程序文件夹"
+            echo "- **Windows (推荐)**: 下载 \`.msi\` 安装包，双击安装，支持自动升级和卸载"
+            echo "- **Windows (便携)**: 下载 \`.exe\` 文件，双击运行即可，无需安装"
+
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: AutoSync ${{ github.ref_name }}
-          body: |
-            ## AutoSync ${{ github.ref_name }}
-
-            ### 下载
-
-            | 平台 | 文件 |
-            |------|------|
-            | macOS (Apple Silicon) | `AutoSync-*-macos-arm64.dmg` |
-            | macOS (Intel) | `AutoSync-*-macos-x86_64.dmg` |
-            | Windows (x86_64) | `AutoSync-*-windows-x86_64.exe` |
-
-            ### 使用方式
-
-            - **macOS**: 下载 `.dmg` 文件，双击打开后拖拽 AutoSync 到应用程序文件夹
-            - **Windows**: 下载 `.exe` 文件，双击运行即可
+          body: ${{ steps.changelog.outputs.changelog }}
           files: artifacts/*
           draft: false
-          prerelease: false
+          prerelease: ${{ env.IS_PRERELEASE }}

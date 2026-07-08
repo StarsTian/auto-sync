@@ -10,7 +10,7 @@
   <Product
     Name='AutoSync'
     Manufacturer='AutoSync'
-    Version='0.1.0'
+    Version='!(bind.FileVersion.AutoSyncExe)'
     Language='1033'
     Codepage='1252'
     Id='*'>

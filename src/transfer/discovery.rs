@@ -18,7 +18,7 @@ use super::error::{Result, TransferError};
 pub const SERVICE_TYPE: &str = "_autosync._tcp.local.";
 
 /// 当前协议版本，握手时校验
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// 设备列表最大容量，防止恶意广播或大量服务导致 OOM
 const MAX_DEVICES: usize = 100;

@@ -33,6 +33,16 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "macros", "time", "fs"] }
 mdns-sd = "0.10"
 flume = "0.11"
+iroh = "1"
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], default-features = false }
+futures-util = "0.3"
+open = "5"
+axum = { version = "0.7", features = ["multipart"] }
+tower = "0.4"
+tower-http = { version = "0.5", features = ["cors", "limit"] }
+rand = "0.8"
+tokio-stream = "0.1"
+qrcode = "0.14"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.54", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }

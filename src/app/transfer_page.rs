@@ -20,14 +20,28 @@ use crate::sync_engine::format_bytes;
 
 /// 页面入口
 pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
-    ui_helpers::section_title(ui, "局域网传输");
-    ui_helpers::section_subtitle(ui, "在同网段设备间收发文件（mDNS + TCP）");
+    ui_helpers::section_title(ui, "文件传输");
+    ui_helpers::section_subtitle(ui, "支持局域网、iroh P2P、NetBird 三种连接模式");
+    ui.add_space(theme::SP_MD);
+
+    render_mode_selector(ui, app);
     ui.add_space(theme::SP_MD);
 
     render_local_settings(ui, app);
     ui.add_space(theme::SP_MD);
 
-    render_device_list(ui, app);
+    // 根据模式渲染不同的设备列表/连接面板
+    match app.transfer_mode {
+        crate::transfer::ConnectionMode::Local => {
+            render_device_list(ui, app);
+        }
+        crate::transfer::ConnectionMode::Iroh => {
+            render_iroh_connection_panel(ui, app);
+        }
+        crate::transfer::ConnectionMode::NetBird => {
+            render_netbird_connection_panel(ui, app);
+        }
+    }
     ui.add_space(theme::SP_MD);
 
     render_send_panel(ui, app);
@@ -46,6 +60,36 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
     if app.transfer_stats.is_some() || app.transfer_receive_stats.is_some() {
         render_results(ui, app);
     }
+}
+
+// === 连接模式选择器 ===
+fn render_mode_selector(ui: &mut egui::Ui, app: &mut AutosyncApp) {
+    ui_helpers::card_with_header(ui, "连接模式", theme::ACCENT, |ui| {
+        ui.horizontal(|ui| {
+            let modes = [
+                crate::transfer::ConnectionMode::Local,
+                crate::transfer::ConnectionMode::Iroh,
+                crate::transfer::ConnectionMode::NetBird,
+            ];
+            for mode in modes {
+                let selected = app.transfer_mode == mode;
+                let label = mode.label();
+                let btn = egui::SelectableLabel::new(
+                    selected,
+                    egui::RichText::new(label).size(13.0),
+                );
+                let resp = ui.add(btn);
+                if resp.clicked() && !app.transfer_server_running && !app.transfer_server_starting && !app.transfer_sending {
+                    app.transfer_mode = mode;
+                }
+            }
+        });
+        ui.add_space(theme::SP_XS);
+        ui.colored_label(
+            theme::TEXT_MUTED,
+            egui::RichText::new(app.transfer_mode.description()).size(11.0),
+        );
+    });
 }
 
 // === 卡片 1：本机设置 ===
@@ -96,20 +140,61 @@ fn render_local_settings(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                     app.stop_transfer_server();
                 }
             });
+            if app.transfer_mode == crate::transfer::ConnectionMode::Iroh
+                && !app.transfer_iroh_endpoint_id.is_empty()
+            {
+                ui.add_space(theme::SP_XS);
+                ui.horizontal(|ui| {
+                    ui.colored_label(theme::TEXT_MUTED, "本机 EndpointId:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.transfer_iroh_endpoint_id.clone())
+                            .desired_width(400.0)
+                            .interactive(false),
+                    );
+                    if ui.button("复制").clicked() {
+                        ui.output_mut(|o| o.copied_text = app.transfer_iroh_endpoint_id.clone());
+                    }
+                });
+            }
         } else if starting {
             ui.horizontal(|ui| {
                 ui_helpers::status_pill(ui, "启动中…", theme::WARN);
                 ui.add_space(theme::SP_SM);
                 ui.colored_label(theme::TEXT_MUTED, "正在初始化网络...");
             });
-        } else if ui_helpers::primary_button(ui, "启动接收服务").clicked() {
-            app.start_transfer_server();
+        } else {
+            let btn_text = match app.transfer_mode {
+                crate::transfer::ConnectionMode::Local => "启动接收服务",
+                crate::transfer::ConnectionMode::Iroh => "启动 iroh 接收服务",
+                crate::transfer::ConnectionMode::NetBird => "启动接收服务（监听所有接口）",
+            };
+            if ui_helpers::primary_button(ui, btn_text).clicked() {
+                app.start_transfer_server();
+            }
+            if app.transfer_mode == crate::transfer::ConnectionMode::NetBird {
+                ui.add_space(theme::SP_XS);
+                ui.colored_label(
+                    theme::TEXT_MUTED,
+                    egui::RichText::new("提示：使用 NetBird 模式需先安装并启动 NetBird 客户端，加入同一网络").size(11.0),
+                );
+            }
         }
 
         ui.add_space(theme::SP_XS);
+        let hint = match app.transfer_mode {
+            crate::transfer::ConnectionMode::Local => {
+                "提示：若无法发现设备，请检查防火墙是否放行本应用"
+            }
+            crate::transfer::ConnectionMode::Iroh => {
+                "提示：启动后请将本机 EndpointId 发送给对端以建立 P2P 连接"
+            }
+            crate::transfer::ConnectionMode::NetBird => {
+                "提示：监听 0.0.0.0，对端通过 NetBird overlay IP 连接本机端口"
+            }
+        };
         ui.colored_label(
             theme::TEXT_MUTED,
-            egui::RichText::new("提示：若无法发现设备，请检查防火墙是否放行本应用").size(11.0),
+            egui::RichText::new(hint).size(11.0),
         );
     });
 }
@@ -203,21 +288,118 @@ fn render_device_list(ui: &mut egui::Ui, app: &mut AutosyncApp) {
     });
 }
 
+// === iroh 对端连接面板 ===
+fn render_iroh_connection_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
+    ui_helpers::card_with_header(ui, "iroh 对端连接", theme::ACCENT, |ui| {
+        if !app.transfer_server_running {
+            ui_helpers::empty_state(ui, "⌠", "请先启动 iroh 接收服务");
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::TEXT_MUTED, "对端 EndpointId");
+            ui.add(
+                egui::TextEdit::singleline(&mut app.transfer_iroh_target_id)
+                    .desired_width(400.0)
+                    .hint_text("粘贴对端的 EndpointId"),
+            );
+        });
+        ui.add_space(theme::SP_XS);
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::TEXT_MUTED, "对端设备名（可选）");
+            ui.add(
+                egui::TextEdit::singleline(&mut app.transfer_iroh_target_name)
+                    .desired_width(260.0)
+                    .hint_text("对端设备名"),
+            );
+        });
+        ui.add_space(theme::SP_XS);
+        ui.colored_label(
+            theme::TEXT_MUTED,
+            egui::RichText::new("提示：将本机 EndpointId 发送给对端，对端输入后即可建立 P2P 连接").size(11.0),
+        );
+    });
+}
+
+// === NetBird 对端连接面板 ===
+fn render_netbird_connection_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
+    ui_helpers::card_with_header(ui, "NetBird 对端连接", theme::ACCENT, |ui| {
+        if !app.transfer_server_running {
+            ui_helpers::empty_state(ui, "⌠", "请先启动接收服务");
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::TEXT_MUTED, "对端 Overlay IP");
+            ui.add(
+                egui::TextEdit::singleline(&mut app.transfer_netbird_target_ip)
+                    .desired_width(200.0)
+                    .hint_text("100.64.x.x"),
+            );
+        });
+        ui.add_space(theme::SP_XS);
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::TEXT_MUTED, "对端端口");
+            ui.add(
+                egui::TextEdit::singleline(&mut app.transfer_netbird_target_port)
+                    .desired_width(80.0)
+                    .hint_text("端口"),
+            );
+        });
+        ui.add_space(theme::SP_XS);
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::TEXT_MUTED, "对端设备名（可选）");
+            ui.add(
+                egui::TextEdit::singleline(&mut app.transfer_netbird_target_name)
+                    .desired_width(200.0)
+                    .hint_text("对端设备名"),
+            );
+        });
+        ui.add_space(theme::SP_XS);
+        ui.colored_label(
+            theme::TEXT_MUTED,
+            egui::RichText::new("提示：需在两台设备上安装 NetBird 客户端并加入同一网络。对端端口为接收服务启动后显示的端口号。").size(11.0),
+        );
+    });
+}
+
 // === 卡片 3：发送面板 ===
 fn render_send_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
     ui_helpers::card_with_header(ui, "发送文件", theme::PRIMARY, |ui| {
         // 目标设备显示
-        let target_name = app
-            .transfer_selected_device
-            .and_then(|i| app.transfer_devices.get(i).map(|d| d.name.clone()));
+        let target_name = match app.transfer_mode {
+            crate::transfer::ConnectionMode::Local => {
+                app.transfer_selected_device
+                    .and_then(|i| app.transfer_devices.get(i).map(|d| d.name.clone()))
+            }
+            crate::transfer::ConnectionMode::Iroh => {
+                if app.transfer_iroh_target_name.trim().is_empty() {
+                    Some("iroh-device".to_string())
+                } else {
+                    Some(app.transfer_iroh_target_name.clone())
+                }
+            }
+            crate::transfer::ConnectionMode::NetBird => {
+                if app.transfer_netbird_target_name.trim().is_empty() {
+                    Some("netbird-device".to_string())
+                } else {
+                    Some(app.transfer_netbird_target_name.clone())
+                }
+            }
+        };
         match &target_name {
             Some(name) => {
                 ui_helpers::stat_row(ui, "目标设备", name);
             }
             None => {
+                let hint = match app.transfer_mode {
+                    crate::transfer::ConnectionMode::Local => "请先在上方选择目标设备",
+                    crate::transfer::ConnectionMode::Iroh => "请先在上方输入对端 EndpointId",
+                    crate::transfer::ConnectionMode::NetBird => {
+                        "请先在上方输入对端 Overlay IP 和端口"
+                    }
+                };
                 ui.colored_label(
                     theme::TEXT_MUTED,
-                    egui::RichText::new("请先在上方选择目标设备").size(12.0),
+                    egui::RichText::new(hint).size(12.0),
                 );
             }
         }
@@ -284,7 +466,20 @@ fn render_send_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
         ui.add_space(theme::SP_SM);
 
         // 发送 / 取消按钮
-        let can_send = target_name.is_some() && count > 0 && !app.transfer_sending;
+        let can_send = match app.transfer_mode {
+            crate::transfer::ConnectionMode::Local => {
+                target_name.is_some() && count > 0 && !app.transfer_sending
+            }
+            crate::transfer::ConnectionMode::Iroh => {
+                !app.transfer_iroh_target_id.trim().is_empty() && count > 0 && !app.transfer_sending
+            }
+            crate::transfer::ConnectionMode::NetBird => {
+                !app.transfer_netbird_target_ip.trim().is_empty()
+                    && !app.transfer_netbird_target_port.trim().is_empty()
+                    && count > 0
+                    && !app.transfer_sending
+            }
+        };
         if app.transfer_sending {
             if ui_helpers::danger_button(ui, "取消发送").clicked() {
                 app.cancel_send();

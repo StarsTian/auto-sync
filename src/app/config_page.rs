@@ -54,11 +54,17 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                     ui.add(
                         egui::TextEdit::singleline(&mut app.form_source).desired_width(400.0),
                     );
-                    // rfd 同步弹出会阻塞一帧，可接受
                     if ui.button("浏览…").clicked() {
                         if let Some(p) = rfd::FileDialog::new().pick_folder() {
                             app.form_source = p.display().to_string();
                         }
+                    }
+                    // 实时校验：源目录是否存在
+                    let src = app.form_source.trim();
+                    if !src.is_empty() && !std::path::Path::new(src).exists() {
+                        ui.colored_label(theme::DANGER, egui::RichText::new("✗ 路径不存在").size(11.0));
+                    } else if !src.is_empty() {
+                        ui.colored_label(theme::SUCCESS, egui::RichText::new("✓").size(11.0));
                     }
                 });
                 ui.end_row();
@@ -198,6 +204,29 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
 
     ui.add_space(theme::SP_MD);
 
+    // === 定时同步卡片 ===
+    ui_helpers::card_with_header(ui, "定时同步", theme::ACCENT, |ui| {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut app.form_scheduled_sync_enabled, "启用定时同步");
+            if app.form_scheduled_sync_enabled {
+                ui.add_space(theme::SP_SM);
+                ui.colored_label(theme::TEXT_MUTED, "间隔");
+                ui.add(
+                    egui::DragValue::new(&mut app.form_scheduled_sync_interval_min)
+                        .clamp_range(1..=10080)
+                        .suffix(" 分钟"),
+                );
+            }
+        });
+        ui.add_space(theme::SP_XS);
+        ui.colored_label(
+            theme::TEXT_MUTED,
+            egui::RichText::new("启用后将按设定间隔自动执行同步，无需手动操作").size(11.0),
+        );
+    });
+
+    ui.add_space(theme::SP_MD);
+
     // === 挂载卷添加卡片 ===
     ui_helpers::card_with_header(ui, "添加当前挂载卷", theme::PRIMARY, |ui| {
         let volumes = list_volumes();
@@ -328,6 +357,12 @@ fn build_config_from_form(app: &AutosyncApp) -> anyhow::Result<Config> {
         verify_hash: app.form_verify_hash,
         detect_renames: app.form_detect_renames,
         compiled_exclude: Vec::new(),
+        share_server_enabled: app.config.share_server_enabled,
+        share_server_port: app.config.share_server_port,
+        share_save_dir: app.config.share_save_dir.clone(),
+        share_max_upload_size: app.config.share_max_upload_size,
+        scheduled_sync_enabled: app.form_scheduled_sync_enabled,
+        scheduled_sync_interval_min: app.form_scheduled_sync_interval_min,
     };
     // 预编译 glob exclude 规则
     cfg.compiled_exclude = cfg

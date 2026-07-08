@@ -7,6 +7,7 @@ use super::theme;
 use super::ui_helpers;
 use crate::config::Config;
 use crate::logger;
+use crate::sync_engine::format_bytes;
 
 pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
     ui_helpers::section_title(ui, "概览");
@@ -161,7 +162,7 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
             ui_helpers::striped_grid(
                 ui,
                 "overview_volumes_grid",
-                &["卷名", "路径", "状态"],
+                &["卷名", "路径", "磁盘空间", "状态"],
                 theme::GRID_SPACING,
                 |ui| {
                     for v in &app.volumes {
@@ -176,6 +177,30 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                                 .monospace()
                                 .size(12.0),
                         );
+                        // 磁盘空间列
+                        match (v.available_space, v.total_space) {
+                            (Some(avail), Some(total)) => {
+                                let used = total.saturating_sub(avail);
+                                let pct = if total > 0 { used as f32 / total as f32 } else { 0.0 };
+                                let space_text = format!(
+                                    "{} / {} ({:.0}%)",
+                                    format_bytes_short(avail),
+                                    format_bytes_short(total),
+                                    pct * 100.0
+                                );
+                                let color = if pct > 0.9 {
+                                    theme::DANGER
+                                } else if pct > 0.7 {
+                                    theme::WARN
+                                } else {
+                                    theme::TEXT_SECONDARY
+                                };
+                                ui.colored_label(color, egui::RichText::new(space_text).size(12.0));
+                            }
+                            _ => {
+                                ui.colored_label(theme::TEXT_MUTED, "—");
+                            }
+                        }
                         let matched = app
                             .config
                             .targets
@@ -211,6 +236,218 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
             theme::TEXT_MUTED,
             egui::RichText::new("开启后，外接卷挂载时将自动触发同步").size(11.0),
         );
+    });
+
+    ui.add_space(theme::SP_MD);
+
+    // 快速同步按钮
+    ui_helpers::card_with_header(ui, "快速同步", theme::PRIMARY, |ui| {
+        if app.sync_running {
+            ui_helpers::status_pill(ui, "同步进行中...", theme::PRIMARY);
+        } else if app.config.targets.is_empty() {
+            ui_helpers::empty_state(ui, "◇", "未配置目标，请先到「配置」页添加");
+        } else {
+            let targets = app.config.targets.clone();
+            ui.horizontal_wrapped(|ui| {
+                if ui_helpers::primary_button(ui, "⇄ 同步全部目标").clicked() {
+                    let all_targets = targets.clone();
+                    app.start_sync(all_targets);
+                }
+                for target in &targets {
+                    if ui.button(format!("→ {}", target)).clicked() {
+                        app.start_sync(vec![target.clone()]);
+                    }
+                }
+            });
+        }
+    });
+
+    ui.add_space(theme::SP_MD);
+
+    // 同步历史记录
+    ui_helpers::card_with_header(ui, "同步历史", theme::ACCENT, |ui| {
+        if app.sync_history.is_empty() {
+            ui_helpers::empty_state(ui, "⏱", "暂无同步记录");
+        } else {
+            ui_helpers::striped_grid(
+                ui,
+                "sync_history_grid",
+                &["时间", "复制", "跳过", "失败", "数据量", "目标"],
+                theme::GRID_SPACING,
+                |ui| {
+                    for entry in app.sync_history.iter().rev() {
+                        ui.label(
+                            egui::RichText::new(entry.time.as_str())
+                                .color(theme::TEXT_PRIMARY)
+                                .size(12.0),
+                        );
+                        ui.colored_label(theme::SUCCESS, entry.copied.to_string());
+                        ui.colored_label(theme::TEXT_MUTED, entry.skipped.to_string());
+                        let fail_color = if entry.failed > 0 { theme::DANGER } else { theme::TEXT_MUTED };
+                        ui.colored_label(fail_color, entry.failed.to_string());
+                        ui.colored_label(
+                            theme::ACCENT,
+                            egui::RichText::new(format_bytes_short(entry.copied_bytes)).size(12.0),
+                        );
+                        let targets_text = entry.targets.join(", ");
+                        ui.colored_label(
+                            theme::TEXT_MUTED,
+                            egui::RichText::new(if targets_text.len() > 30 {
+                                format!("{}...", &targets_text[..30])
+                            } else {
+                                targets_text
+                            }).size(11.0),
+                        );
+                        ui.end_row();
+                    }
+                },
+            );
+        }
+    });
+
+    ui.add_space(theme::SP_MD);
+
+    // 版本更新检查
+    app.check_for_update();
+    ui_helpers::card_with_header(ui, "版本更新", theme::PRIMARY, |ui| {
+        // 正在下载时优先显示下载进度
+        if app.update_download_rx.is_some() || app.update_download_progress.is_some() {
+            if let Some((downloaded, total)) = &app.update_download_progress {
+                let pct = if *total > 0 { *downloaded as f32 / *total as f32 } else { 0.0 };
+                ui.horizontal(|ui| {
+                    ui_helpers::status_pill(ui, "下载中", theme::PRIMARY);
+                    ui.colored_label(
+                        theme::TEXT_MUTED,
+                        egui::RichText::new(format!(
+                            "{} / {} ({:.0}%)",
+                            format_bytes(*downloaded),
+                            format_bytes(*total),
+                            pct * 100.0
+                        )).size(12.0),
+                    );
+                });
+                ui.add_space(theme::SP_XS);
+                let progress_bar = egui::ProgressBar::new(pct)
+                    .show_percentage()
+                    .desired_width(ui.available_width());
+                ui.add(progress_bar);
+            }
+        } else if let Some(path) = &app.update_download_path {
+            // 下载完成
+            ui.horizontal(|ui| {
+                ui_helpers::status_pill(ui, "下载完成", theme::SUCCESS);
+                ui.colored_label(
+                    theme::TEXT_MUTED,
+                    egui::RichText::new(path.file_name().unwrap_or_default().to_string_lossy()).size(12.0),
+                );
+            });
+            ui.add_space(theme::SP_XS);
+            ui.horizontal(|ui| {
+                if ui_helpers::primary_button(ui, "打开文件").clicked() {
+                    if let Err(e) = crate::updater::reveal_in_file_manager(path) {
+                        logger::push_log("ERROR", &format!("打开文件失败: {e}"));
+                    }
+                }
+                if ui_helpers::primary_button(ui, "安装更新").clicked() {
+                    if let Err(e) = open::that(path) {
+                        logger::push_log("ERROR", &format!("打开安装包失败: {e}"));
+                    }
+                }
+            });
+        } else if let Some(err) = &app.update_download_error {
+            // 下载失败
+            ui.horizontal(|ui| {
+                ui_helpers::status_pill(ui, "下载失败", theme::DANGER);
+                ui.colored_label(theme::TEXT_MUTED, egui::RichText::new(err.as_str()).size(11.0));
+            });
+            ui.add_space(theme::SP_XS);
+            if ui_helpers::primary_button(ui, "重试").clicked() {
+                app.update_download_error = None;
+                // 重新检查并触发下载
+                app.update_status = None;
+                app.last_update_check = None;
+                app.check_for_update();
+            }
+        } else if app.update_check_rx.is_some() {
+            ui.horizontal(|ui| {
+               ui_helpers::status_pill(ui, "检查中...", theme::TEXT_MUTED);
+            });
+        } else if let Some(status) = &app.update_status {
+            match status {
+                Ok(crate::updater::UpdateStatus::UpToDate) => {
+                    ui.horizontal(|ui| {
+                        ui_helpers::status_pill(ui, "已是最新", theme::SUCCESS);
+                        ui.colored_label(
+                            theme::TEXT_MUTED,
+                            egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(12.0),
+                        );
+                    });
+                }
+                Ok(crate::updater::UpdateStatus::NewVersion { tag, url, changelog, download_asset }) => {
+                    ui.horizontal(|ui| {
+                        ui_helpers::status_pill(ui, "有新版本", theme::WARN);
+                        ui.colored_label(
+                            theme::TEXT_PRIMARY,
+                            egui::RichText::new(tag).strong().size(13.0),
+                        );
+                    });
+                    // 显示 changelog 摘要（前 200 字符）
+                    if !changelog.is_empty() {
+                        ui.add_space(theme::SP_XS);
+                        let summary = if changelog.len() > 200 {
+                            format!("{}...", &changelog[..200])
+                        } else {
+                            changelog.clone()
+                        };
+                        ui.colored_label(
+                            theme::TEXT_MUTED,
+                            egui::RichText::new(summary).size(11.0),
+                        );
+                    }
+                    ui.add_space(theme::SP_XS);
+                    // 提前提取 asset 和 url，避免借用冲突
+                    let asset_clone = download_asset.clone();
+                    let url_clone = url.clone();
+                    ui.horizontal(|ui| {
+                        if let Some(asset) = &asset_clone {
+                            if ui_helpers::primary_button(ui, "下载更新").clicked() {
+                                app.start_update_download(asset.clone());
+                            }
+                            ui.colored_label(
+                                theme::TEXT_MUTED,
+                                egui::RichText::new(format_bytes(asset.size)).size(11.0),
+                            );
+                        }
+                        if ui_helpers::primary_button(ui, "前往网页").clicked() {
+                            if let Err(e) = open::that(&url_clone) {
+                                logger::push_log("ERROR", &format!("打开链接失败: {e}"));
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    ui.horizontal(|ui| {
+                        ui_helpers::status_pill(ui, "检查失败", theme::DANGER);
+                        ui.colored_label(
+                            theme::TEXT_MUTED,
+                            egui::RichText::new(e).size(11.0),
+                        );
+                    });
+                }
+            }
+        } else {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    theme::TEXT_MUTED,
+                    egui::RichText::new(format!("当前版本 v{}", env!("CARGO_PKG_VERSION"))).size(12.0),
+                );
+                if ui_helpers::primary_button(ui, "检查更新").clicked() {
+                    app.update_status = None;
+                    app.last_update_check = None;
+                    app.check_for_update();
+                }
+            });
+        }
     });
 }
 

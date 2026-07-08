@@ -1,0 +1,463 @@
+// NetBird overlay IP 连接模式：跨外网设备连接
+//
+// 工作方式：用户在设备上安装 NetBird 客户端并加入同一网络，
+// 每台设备获得 overlay IP（100.64.x.x 段）。
+// auto-sync 通过 overlay IP 进行普通 TCP 连接，复用现有 protocol.rs 协议。
+//
+// 此模块不嵌入 NetBird 库，仅提供基于 overlay IP 的连接逻辑：
+// - 用户手动输入对端的 overlay IP
+// - 通过标准 TCP 连接传输文件
+// - 复用 sender.rs / server.rs 的传输逻辑
+
+use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use super::error::{Result, TransferError};
+use super::protocol::{
+    compute_chunk_hash, compute_file_hash, read_frame, write_frame, FileMeta,
+    TransferDirection, TransferMessage, TransferStats, CHUNK_SIZE,
+};
+use super::TransferProgress;
+use crate::sync_engine::SyncCancel;
+
+/// NetBird 连接超时
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 发送缓冲区大小
+const SEND_BUF_SIZE: usize = 1024 * 1024;
+
+/// 进度推送间隔
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// 分块最大重试次数
+const MAX_CHUNK_RETRIES: u32 = 3;
+
+/// NetBird 设备信息（用户手动输入）
+#[derive(Debug, Clone)]
+pub struct NetbirdDevice {
+    /// 设备名（用户自定义）
+    pub name: String,
+    /// NetBird overlay IP（如 100.64.0.2）
+    pub overlay_ip: String,
+    /// TCP 端口
+    pub port: u16,
+}
+
+/// 启动 NetBird 模式发送：通过 overlay IP 连接对端
+///
+/// 复用标准 TCP 连接，数据通过 NetBird WireGuard 隧道加密传输。
+pub fn start_netbird_send(
+    target: NetbirdDevice,
+    files: Vec<PathBuf>,
+    progress_tx: crossbeam_channel::Sender<TransferProgress>,
+    result_tx: crossbeam_channel::Sender<TransferStats>,
+    cancel: SyncCancel,
+) {
+    // 预留副本，用于线程 spawn 失败时上报错误
+    let err_target_name = target.name.clone();
+    let err_files = files.clone();
+    let err_result_tx = result_tx.clone();
+    thread::Builder::new()
+        .name("netbird-sender".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    crate::logger::push_log("ERROR", &format!("创建发送 runtime 失败: {e}"));
+                    let _ = result_tx.send(TransferStats {
+                        direction: TransferDirection::Send,
+                        peer_device: target.name.clone(),
+                        files_failed: files.len() as u64,
+                        failures: files
+                            .iter()
+                            .map(|p| (p.clone(), format!("runtime 失败: {e}")))
+                            .collect(),
+                        ..Default::default()
+                    });
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let stats = run_netbird_send(target, files, &progress_tx, &cancel).await;
+                let _ = result_tx.send(stats);
+            });
+        })
+        .map_err(|e| {
+            crate::logger::push_log("ERROR", &format!("启动 netbird 发送线程失败: {e}"));
+            let _ = err_result_tx.send(TransferStats {
+                direction: TransferDirection::Send,
+                peer_device: err_target_name,
+                files_failed: err_files.len() as u64,
+                failures: err_files
+                    .iter()
+                    .map(|p| (p.clone(), format!("启动发送线程失败: {e}")))
+                    .collect(),
+                ..Default::default()
+            });
+        })
+        .ok();
+}
+
+/// NetBird 发送主逻辑
+async fn run_netbird_send(
+    target: NetbirdDevice,
+    files: Vec<PathBuf>,
+    progress_tx: &crossbeam_channel::Sender<TransferProgress>,
+    cancel: &SyncCancel,
+) -> TransferStats {
+    let mut stats = TransferStats {
+        direction: TransferDirection::Send,
+        peer_device: target.name.clone(),
+        ..Default::default()
+    };
+
+    let addr = format!("{}:{}", target.overlay_ip, target.port);
+    crate::logger::push_log("INFO", &format!("通过 NetBird 连接: {}", addr));
+
+    let stream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            crate::logger::push_log("ERROR", &format!("连接 {} 失败: {e}", addr));
+            stats.files_failed = files.len() as u64;
+            stats.failures = files
+                .iter()
+                .map(|p| (p.clone(), format!("连接失败: {e}")))
+                .collect();
+            stats.truncated_failures = stats.failures.len().saturating_sub(1000) as u64;
+            stats.failures.truncate(1000);
+            return stats;
+        }
+        Err(_) => {
+            crate::logger::push_log(
+                "ERROR",
+                &format!("连接 {} 超时（{}秒）", addr, CONNECT_TIMEOUT.as_secs()),
+            );
+            stats.files_failed = files.len() as u64;
+            return stats;
+        }
+    };
+    let _ = stream.set_nodelay(true);
+
+    crate::logger::push_log("INFO", &format!("已连接到 {}", target.name));
+    let (mut reader, mut writer) = stream.into_split();
+
+    // 握手
+    let protocol_version = super::discovery::PROTOCOL_VERSION;
+    if let Err(e) = write_frame(
+        &mut writer,
+        &TransferMessage::Hello {
+            device_name: "self".to_string(),
+            protocol_version,
+        },
+    )
+    .await
+    {
+        crate::logger::push_log("ERROR", &format!("发送 Hello 失败: {e}"));
+        stats.files_failed = files.len() as u64;
+        return stats;
+    }
+
+    let peer_accept = match read_frame(&mut reader).await {
+        Ok(TransferMessage::Ready { accept, .. }) => accept,
+        Ok(_) => {
+            crate::logger::push_log("ERROR", "期望 Ready 信令");
+            stats.files_failed = files.len() as u64;
+            return stats;
+        }
+        Err(e) => {
+            crate::logger::push_log("ERROR", &format!("读取 Ready 失败: {e}"));
+            stats.files_failed = files.len() as u64;
+            return stats;
+        }
+    };
+
+    if !peer_accept {
+        crate::logger::push_log("WARN", "对端拒绝接收");
+        stats.files_failed = files.len() as u64;
+        return stats;
+    }
+
+    let use_chunks = protocol_version >= 2;
+    let total = files.len() as u64;
+
+    for (idx, path) in files.iter().enumerate() {
+        if cancel.is_cancelled() {
+            stats.cancelled = true;
+            break;
+        }
+        match send_one_file(
+            &mut reader,
+            &mut writer,
+            path,
+            idx as u64,
+            total,
+            progress_tx,
+            cancel,
+            use_chunks,
+        )
+        .await
+        {
+            Ok(bytes_sent) => {
+                stats.files_sent += 1;
+                stats.bytes_transferred += bytes_sent;
+                crate::logger::push_log("INFO", &format!("已发送: {}", path.display()));
+            }
+            Err(e) => {
+                stats.files_failed += 1;
+                crate::sync_engine::push_failure_bounded(
+                    &mut stats.failures,
+                    &mut stats.truncated_failures,
+                    path.clone(),
+                    e.to_string(),
+                );
+                crate::logger::push_log("WARN", &format!("发送失败 {}: {e}", path.display()));
+            }
+        }
+    }
+
+    let _ = write_frame(&mut writer, &TransferMessage::Bye).await;
+    let _ = writer.shutdown().await;
+
+    stats
+}
+
+/// 发送单个文件
+async fn send_one_file(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    path: &PathBuf,
+    idx: u64,
+    total: u64,
+    progress_tx: &crossbeam_channel::Sender<TransferProgress>,
+    cancel: &SyncCancel,
+    use_chunks: bool,
+) -> Result<u64> {
+    let meta = {
+        let path_clone = path.clone();
+        tokio::task::spawn_blocking(move || -> Result<FileMeta> {
+            let size = std::fs::metadata(&path_clone)?.len();
+            let hash = compute_file_hash(&path_clone)?;
+            let name = path_clone
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".to_string());
+            let chunk_count = FileMeta::calc_chunk_count(size, use_chunks);
+            Ok(FileMeta {
+                name,
+                size,
+                hash,
+                chunk_count,
+            })
+        })
+        .await
+        .map_err(|e| TransferError::Protocol(format!("元数据任务失败: {e}")))?
+        .map_err(|e| TransferError::Protocol(format!("读取文件元数据失败: {e}")))?
+    };
+
+    write_frame(writer, &TransferMessage::FileMeta(meta.clone())).await?;
+
+    let accept = read_frame(reader).await?;
+    let resume_offset = match accept {
+        TransferMessage::Accept { offset } => offset,
+        _ => return Err(TransferError::Protocol("期望 Accept 信令".to_string())),
+    };
+
+    if meta.chunk_count > 0 {
+        send_file_chunked(
+            reader, writer, path, &meta, idx, total, progress_tx, cancel, resume_offset,
+        )
+        .await
+    } else {
+        send_file_stream(
+            reader, writer, path, &meta, idx, total, progress_tx, cancel, resume_offset,
+        )
+        .await
+    }
+}
+
+/// 分块模式发送文件
+async fn send_file_chunked(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    path: &PathBuf,
+    meta: &FileMeta,
+    idx: u64,
+    total: u64,
+    progress_tx: &crossbeam_channel::Sender<TransferProgress>,
+    cancel: &SyncCancel,
+    resume_offset: u64,
+) -> Result<u64> {
+    let start_chunk = (resume_offset / CHUNK_SIZE) as usize;
+    let mut file = tokio::fs::File::open(path).await?;
+    file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
+
+    let mut buf = vec![0u8; CHUNK_SIZE as usize];
+    let mut processed: u64 = resume_offset;
+    let mut bytes_sent: u64 = 0;
+    let mut last_progress = std::time::Instant::now();
+
+    for chunk_idx in start_chunk..(meta.chunk_count as usize) {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Protocol("发送已取消".to_string()));
+        }
+
+        let chunk_offset = chunk_idx as u64 * CHUNK_SIZE;
+        let chunk_len = ((meta.size - chunk_offset).min(CHUNK_SIZE)) as usize;
+
+        let n = file.read(&mut buf[..chunk_len]).await?;
+        if n == 0 {
+            break;
+        }
+        let chunk_data = &buf[..n];
+        let chunk_hash = compute_chunk_hash(chunk_data);
+
+        let mut retries = 0u32;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(TransferError::Protocol("发送已取消".to_string()));
+            }
+
+            write_frame(
+                writer,
+                &TransferMessage::Chunk {
+                    index: chunk_idx as u64,
+                    offset: chunk_offset,
+                    size: n as u32,
+                    hash: chunk_hash.clone(),
+                },
+            )
+            .await?;
+            writer.write_all(chunk_data).await?;
+            writer.flush().await?;
+
+            let ack = read_frame(reader).await?;
+            match ack {
+                TransferMessage::ChunkAck {
+                    index, ok, hash_ok,
+                } => {
+                    if index != chunk_idx as u64 {
+                        return Err(TransferError::Protocol(format!(
+                            "分块 ACK 序号不匹配: 期望 {} 收到 {}",
+                            chunk_idx, index
+                        )));
+                    }
+                    if ok && hash_ok {
+                        break;
+                    }
+                    if !hash_ok {
+                        retries += 1;
+                        if retries >= MAX_CHUNK_RETRIES {
+                            return Err(TransferError::Protocol(format!(
+                                "分块 {} 哈希校验失败，重试 {} 次后放弃",
+                                chunk_idx, MAX_CHUNK_RETRIES
+                            )));
+                        }
+                        continue;
+                    }
+                    return Err(TransferError::Protocol(format!(
+                        "分块 {} 被对端拒绝",
+                        chunk_idx
+                    )));
+                }
+                _ => {
+                    return Err(TransferError::Protocol(
+                        "期望 ChunkAck 信令".to_string(),
+                    ));
+                }
+            }
+        }
+
+        processed += n as u64;
+        bytes_sent += n as u64;
+
+        if last_progress.elapsed() >= PROGRESS_INTERVAL || processed >= meta.size {
+            last_progress = std::time::Instant::now();
+            let _ = progress_tx.try_send(TransferProgress {
+                current_file: meta.name.clone(),
+                processed_bytes: processed,
+                total_bytes: meta.size,
+                files_done: idx,
+                files_total: total,
+                direction: TransferDirection::Send,
+            });
+        }
+    }
+
+    let done = read_frame(reader).await?;
+    match done {
+        TransferMessage::Done { success, hash_ok, msg } => {
+            if success && hash_ok {
+                Ok(bytes_sent)
+            } else {
+                Err(TransferError::Protocol(format!("对端校验失败: {msg}")))
+            }
+        }
+        _ => Err(TransferError::Protocol("期望 Done 信令".to_string())),
+    }
+}
+
+/// 整文件流式发送（小文件）
+async fn send_file_stream(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    path: &PathBuf,
+    meta: &FileMeta,
+    idx: u64,
+    total: u64,
+    progress_tx: &crossbeam_channel::Sender<TransferProgress>,
+    cancel: &SyncCancel,
+    resume_offset: u64,
+) -> Result<u64> {
+    let mut file = tokio::fs::File::open(path).await?;
+    if resume_offset > 0 {
+        file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
+    }
+
+    let mut buf = vec![0u8; SEND_BUF_SIZE];
+    let mut processed: u64 = resume_offset;
+    let mut last_progress = std::time::Instant::now();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Protocol("发送已取消".to_string()));
+        }
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).await?;
+        processed += n as u64;
+        if last_progress.elapsed() >= PROGRESS_INTERVAL || processed >= meta.size {
+            last_progress = std::time::Instant::now();
+            let _ = progress_tx.try_send(TransferProgress {
+                current_file: meta.name.clone(),
+                processed_bytes: processed,
+                total_bytes: meta.size,
+                files_done: idx,
+                files_total: total,
+                direction: TransferDirection::Send,
+            });
+        }
+    }
+    writer.flush().await?;
+
+    let bytes_sent = processed - resume_offset;
+
+    let done = read_frame(reader).await?;
+    match done {
+        TransferMessage::Done { success, hash_ok, msg } => {
+            if success && hash_ok {
+                Ok(bytes_sent)
+            } else {
+                Err(TransferError::Protocol(format!("对端校验失败: {msg}")))
+            }
+        }
+        _ => Err(TransferError::Protocol("期望 Done 信令".to_string())),
+    }
+}

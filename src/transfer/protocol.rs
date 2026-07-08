@@ -1,13 +1,18 @@
 // 传输协议：信令枚举 + 帧编解码 + 文件哈希
 //
-// 协议设计：
+// 协议设计（v2）：
 // - 所有信令为 JSON，前加 4 字节大端长度前缀（length-prefixed framing）
 // - 文件字节流紧跟在 Accept 信令之后，不带帧头，长度由 FileMeta.size 决定
 // - 信令用 `#[serde(tag = "type")]` 内部标签，便于扩展
+// - v2 支持分块传输与断点续传
 //
-// 信令流：
+// 信令流（v2 分块模式）：
+//   发送方 → 接收方: Hello, FileMeta, Chunk, Chunk, ..., Bye
+//   接收方 → 发送方: Ready, Accept(offset), ChunkAck, ..., Done
+//
+// 信令流（v1 兼容 / 小文件回退）：
 //   发送方 → 接收方: Hello, FileMeta, Bye
-//   接收方 → 发送方: Ready, Accept, Done
+//   接收方 → 发送方: Ready, Accept(offset=0), Done
 
 use std::path::Path;
 
@@ -23,6 +28,12 @@ pub enum TransferDirection {
     Send,
     Receive,
 }
+
+/// 分块大小：4 MiB，平衡网络效率与重传开销
+pub const CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+
+/// 启用分块传输的文件大小阈值：低于此值直接整文件传输，无需分块开销
+pub const CHUNK_THRESHOLD: u64 = 16 * 1024 * 1024;
 
 /// 所有信令的统一枚举。`type` 字段做内部标签，序列化后形如 `{"type":"hello",...}`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,9 +55,26 @@ pub enum TransferMessage {
     /// 发送方 → 接收方：文件元数据（含 xxh3 哈希用于校验）
     #[serde(rename = "file_meta")]
     FileMeta(FileMeta),
-    /// 接收方 → 发送方：确认接收，offset 为续传偏移（v1 恒为 0）
+    /// 接收方 → 发送方：确认接收，offset 为续传偏移
+    /// v1 恒为 0；v2 分块模式下为已接收的字节偏移量
     #[serde(rename = "accept")]
     Accept { offset: u64 },
+    /// 发送方 → 接收方：分块数据（仅 v2 分块模式使用）
+    /// chunk_index 从 0 开始，data 为 base64 编码的块数据
+    #[serde(rename = "chunk")]
+    Chunk {
+        index: u64,
+        offset: u64,
+        size: u32,
+        hash: String,
+    },
+    /// 接收方 → 发送方：分块确认（仅 v2 分块模式使用）
+    #[serde(rename = "chunk_ack")]
+    ChunkAck {
+        index: u64,
+        ok: bool,
+        hash_ok: bool,
+    },
     /// 接收方 → 发送方：单文件传输完成应答
     #[serde(rename = "done")]
     Done {
@@ -66,6 +94,20 @@ pub struct FileMeta {
     pub size: u64,
     /// xxh3 哈希，格式 "xxh3:<hex>"，空文件为 "xxh3:0"
     pub hash: String,
+    /// 分块数量（v2 分块模式；v1 或小文件为 0 表示不分块）
+    #[serde(default)]
+    pub chunk_count: u64,
+}
+
+impl FileMeta {
+    /// 根据文件大小和协议版本计算分块数
+    /// 返回 0 表示不分块（小文件或 v1 协议）
+    pub fn calc_chunk_count(file_size: u64, use_chunks: bool) -> u64 {
+        if !use_chunks || file_size < CHUNK_THRESHOLD {
+            return 0;
+        }
+        (file_size + CHUNK_SIZE - 1) / CHUNK_SIZE
+    }
 }
 
 /// 传输统计：发送/接收任务结束后通过 channel 回传主线程
@@ -147,6 +189,33 @@ pub fn compute_file_hash(path: &Path) -> Result<String> {
     Ok(format!("xxh3:{:x}", hasher.digest()))
 }
 
+/// 计算字节切片的 xxh3 哈希，返回 "xxh3:<hex>" 格式字符串
+pub fn compute_chunk_hash(data: &[u8]) -> String {
+    let hash = xxhash_rust::xxh3::xxh3_64(data);
+    format!("xxh3:{:x}", hash)
+}
+
+/// 计算文件指定范围 [offset, offset+len) 的 xxh3 哈希
+pub fn compute_range_hash(path: &Path, offset: u64, len: u64) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut reader = std::io::BufReader::with_capacity(CHUNK_SIZE as usize, f);
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut remaining = len;
+    let mut buf = vec![0u8; (CHUNK_SIZE as usize).min(1024 * 1024)];
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len() as u64) as usize;
+        let n = reader.read(&mut buf[..to_read])?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(format!("xxh3:{:x}", hasher.digest()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,8 +236,21 @@ mod tests {
                 name: "x.txt".into(),
                 size: 10,
                 hash: "xxh3:abc".into(),
+                chunk_count: 0,
             }),
             TransferMessage::Accept { offset: 0 },
+            TransferMessage::Accept { offset: 4194304 },
+            TransferMessage::Chunk {
+                index: 0,
+                offset: 0,
+                size: 1024,
+                hash: "xxh3:deadbeef".into(),
+            },
+            TransferMessage::ChunkAck {
+                index: 0,
+                ok: true,
+                hash_ok: true,
+            },
             TransferMessage::Done {
                 success: true,
                 hash_ok: true,
@@ -179,7 +261,6 @@ mod tests {
         for m in cases {
             let json = serde_json::to_string(&m).unwrap();
             let back: TransferMessage = serde_json::from_str(&json).unwrap();
-            // 比较序列化结果（枚举不含 PartialEq derive，用 JSON 字符串对比）
             let back_json = serde_json::to_string(&back).unwrap();
             assert_eq!(json, back_json);
         }
@@ -189,7 +270,7 @@ mod tests {
     async fn frame_roundtrip() {
         let msg = TransferMessage::Hello {
             device_name: "tester".into(),
-            protocol_version: 1,
+            protocol_version: 2,
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &msg).await.unwrap();
@@ -215,5 +296,15 @@ mod tests {
         assert_eq!(h1, h2);
         assert!(h1.starts_with("xxh3:"));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn chunk_count_calc() {
+        assert_eq!(FileMeta::calc_chunk_count(1024, true), 0);
+        assert_eq!(FileMeta::calc_chunk_count(15 * 1024 * 1024, true), 0);
+        assert_eq!(FileMeta::calc_chunk_count(16 * 1024 * 1024, true), 4);
+        assert_eq!(FileMeta::calc_chunk_count(17 * 1024 * 1024, true), 5);
+        assert_eq!(FileMeta::calc_chunk_count(100 * 1024 * 1024 * 1024, true), 25600);
+        assert_eq!(FileMeta::calc_chunk_count(100 * 1024 * 1024 * 1024, false), 0);
     }
 }
