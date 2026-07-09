@@ -103,9 +103,39 @@ form.addEventListener('submit', e => {{
     alert('请至少选择一个文件');
     return;
   }}
+  e.preventDefault();
   submitBtn.disabled = true;
   submitBtn.textContent = '上传中...';
   progress.style.display = 'block';
+
+  // 用 XHR 上传以获取真实进度
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', form.action);
+  xhr.upload.onprogress = ev => {{
+    if (ev.lengthComputable) {{
+      const pct = Math.round(ev.loaded / ev.total * 100);
+      progressFill.style.width = pct + '%';
+      submitBtn.textContent = '上传中 ' + pct + '%';
+    }}
+  }};
+  xhr.onload = () => {{
+    if (xhr.status === 200) {{
+      document.open();
+      document.write(xhr.responseText);
+      document.close();
+    }} else {{
+      submitBtn.disabled = false;
+      submitBtn.textContent = '重新上传';
+      progressFill.style.background = '#ef4444';
+      progressFill.style.width = '100%';
+    }}
+  }};
+  xhr.onerror = () => {{
+    submitBtn.disabled = false;
+    submitBtn.textContent = '重新上传';
+    progressFill.style.background = '#ef4444';
+  }};
+  xhr.send(new FormData(form));
 }});
 </script>
 </body>
@@ -136,11 +166,14 @@ pub fn upload_success_page(file_count: usize, total_bytes: u64) -> String {
 * {{ box-sizing: border-box; margin: 0; padding: 0; }}
 body {{ font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: #0f1117; color: #e4e6eb; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }}
 .card {{ background: #1a1d27; border: 1px solid #2a2f3d; border-radius: 12px; padding: 40px; max-width: 440px; width: 100%; text-align: center; box-shadow: 0 8px 32px rgba(0,0,0,0.4); }}
-.icon {{ font-size: 48px; margin-bottom: 16px; }}
+.icon {{ font-size: 48px; margin-bottom: 16px; color: #22c55e; }}
 h1 {{ font-size: 20px; margin-bottom: 8px; color: #fff; }}
 .stats {{ color: #8b92a5; font-size: 13px; margin: 16px 0 24px; }}
+.btn-group {{ display: flex; gap: 12px; justify-content: center; }}
 .btn {{ padding: 10px 24px; background: transparent; color: #8b92a5; border: 1px solid #3a4055; border-radius: 8px; font-size: 13px; cursor: pointer; }}
 .btn:hover {{ border-color: #4a9eff; color: #4a9eff; }}
+.btn-primary {{ background: #4a9eff; color: #fff; border-color: #4a9eff; }}
+.btn-primary:hover {{ background: #3a8eef; border-color: #3a8eef; color: #fff; }}
 </style>
 </head>
 <body>
@@ -148,7 +181,10 @@ h1 {{ font-size: 20px; margin-bottom: 8px; color: #fff; }}
 <div class="icon">✓</div>
 <h1>上传成功</h1>
 <div class="stats">共 {file_count} 个文件 · {size_str}</div>
+<div class="btn-group">
+<button class="btn btn-primary" onclick="history.back()">再次上传</button>
 <button class="btn" onclick="window.close()">关闭</button>
+</div>
 </div>
 </body>
 </html>"#
@@ -195,4 +231,56 @@ h1 {{ font-size: 20px; margin-bottom: 8px; color: #fff; }}
 /// 健康检查响应
 pub fn health_json() -> &'static str {
     r#"{"status":"ok"}"#
+}
+
+/// 密码输入页面（设置了密码的分享访问时显示）
+/// `kind` = "download" 或 "upload"，决定提交后跳转的路径前缀
+pub fn password_input_page(token: &str, kind: &str) -> String {
+    let action = match kind {
+        "upload" => format!("/u/{}", token),
+        _ => format!("/d/{}", token),
+    };
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>需要密码</title>
+<style>
+* {{ box-sizing: border-box; margin: 0; padding: 0; }}
+body {{ font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: #0f1117; color: #e4e6eb; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }}
+.card {{ background: #1a1d27; border: 1px solid #2a2f3d; border-radius: 12px; padding: 40px; max-width: 400px; width: 100%; text-align: center; box-shadow: 0 8px 32px rgba(0,0,0,0.4); }}
+.icon {{ font-size: 40px; margin-bottom: 16px; }}
+h1 {{ font-size: 18px; margin-bottom: 8px; color: #fff; }}
+.subtitle {{ color: #8b92a5; font-size: 13px; margin-bottom: 24px; }}
+.input {{ width: 100%; padding: 12px; background: #0f1117; border: 1px solid #3a4055; border-radius: 8px; color: #e4e6eb; font-size: 14px; margin-bottom: 16px; }}
+.input:focus {{ outline: none; border-color: #4a9eff; }}
+.btn {{ width: 100%; padding: 12px; background: #4a9eff; color: #fff; border: none; border-radius: 8px; font-size: 14px; font-weight: 600; cursor: pointer; }}
+.btn:hover {{ background: #3a8eef; }}
+.error {{ color: #ef4444; font-size: 12px; margin-bottom: 12px; display: none; }}
+</style>
+</head>
+<body>
+<div class="card">
+<div class="icon">🔒</div>
+<h1>需要访问密码</h1>
+<div class="subtitle">此链接受密码保护，请输入密码继续</div>
+<form method="GET" action="{action}" id="pwd-form">
+<input type="password" class="input" name="pwd" placeholder="输入密码" autofocus id="pwd-input">
+<div class="error" id="err"></div>
+<button type="submit" class="btn">确认</button>
+</form>
+</div>
+<script>
+// 检查 URL 中是否有错误标记（401 状态码表示密码错误）
+if (window.location.search.includes('pwd=')) {{
+  document.getElementById('err').textContent = '密码错误，请重试';
+  document.getElementById('err').style.display = 'block';
+  document.getElementById('pwd-input').value = new URLSearchParams(window.location.search).get('pwd') || '';
+}}
+</script>
+</body>
+</html>"#
+    )
 }

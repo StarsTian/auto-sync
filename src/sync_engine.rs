@@ -1693,6 +1693,8 @@ mod tests {
             share_server_port: 0,
             share_save_dir: String::new(),
             share_max_upload_size: 0,
+            scheduled_sync_enabled: false,
+            scheduled_sync_interval_min: 60,
         };
         c.compiled_exclude = c
             .exclude
@@ -1812,6 +1814,8 @@ mod tests {
             share_server_port: 0,
             share_save_dir: String::new(),
             share_max_upload_size: 0,
+            scheduled_sync_enabled: false,
+            scheduled_sync_interval_min: 60,
         };
         cfg.compiled_exclude = vec![];
 
@@ -1854,6 +1858,8 @@ mod tests {
             share_server_port: 0,
             share_save_dir: String::new(),
             share_max_upload_size: 0,
+            scheduled_sync_enabled: false,
+            scheduled_sync_interval_min: 60,
         };
         cfg.compiled_exclude = cfg
             .exclude

@@ -1,6 +1,6 @@
 [package]
 name = "auto-sync"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [[bin]]
@@ -54,6 +54,6 @@ libc = "0.2"
 name = "AutoSync"
 identifier = "com.autosync.app"
 icon = ["assets/icon.icns"]
-version = "0.2.0"
+version = "0.3.0"
 copyright = "Copyright © 2026 AutoSync"
 category = "public.app-category.utilities"

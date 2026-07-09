@@ -295,11 +295,11 @@ impl ShareManager {
     /// 原子校验 + 预扣下载计数（避免 TOCTOU 竞态）
     ///
     /// 在同一把写锁内完成：
-    /// 1. 校验 token 存在、启用、未过期、未超下载次数
+    /// 1. 校验 token 存在、启用、未过期、未超下载次数、密码正确
     /// 2. 下载计数 +1
     ///
     /// 若后续下载失败，调用方应调用 `decrement_download` 回滚。
-    pub fn validate_and_increment(&self, token: &str) -> Result<ShareRecord> {
+    pub fn validate_and_increment(&self, token: &str, password: Option<&str>) -> Result<ShareRecord> {
         let mut records = self
             .records
             .write()
@@ -320,6 +320,16 @@ impl ShareManager {
         if let Some(max) = record.max_downloads {
             if record.download_count >= max {
                 return Err(ShareError::MaxDownloadsReached(token.to_string()));
+            }
+        }
+        // 密码校验
+        if let Some(ref required_pwd) = record.password {
+            match password {
+                None => return Err(ShareError::PasswordRequired(token.to_string())),
+                Some(provided) if provided != required_pwd => {
+                    return Err(ShareError::PasswordIncorrect(token.to_string()));
+                }
+                _ => {}
             }
         }
 
@@ -647,15 +657,15 @@ mod tests {
             .unwrap();
 
         // 第一次：成功，计数=1
-        let r1 = mgr.validate_and_increment(&record.token).unwrap();
+        let r1 = mgr.validate_and_increment(&record.token, None).unwrap();
         assert_eq!(r1.download_count, 1);
 
         // 第二次：成功，计数=2
-        let r2 = mgr.validate_and_increment(&record.token).unwrap();
+        let r2 = mgr.validate_and_increment(&record.token, None).unwrap();
         assert_eq!(r2.download_count, 2);
 
         // 第三次：应失败（超过 max=2）
-        let r3 = mgr.validate_and_increment(&record.token);
+        let r3 = mgr.validate_and_increment(&record.token, None);
         assert!(r3.is_err());
         match r3.unwrap_err() {
             ShareError::MaxDownloadsReached(_) => {}
@@ -676,14 +686,45 @@ mod tests {
             .unwrap();
 
         // 预扣
-        let r1 = mgr.validate_and_increment(&record.token).unwrap();
+        let r1 = mgr.validate_and_increment(&record.token, None).unwrap();
         assert_eq!(r1.download_count, 1);
 
         // 回滚
         mgr.decrement_download(&record.token).unwrap();
 
         // 再次预扣应成功（计数回到 0）
-        let r2 = mgr.validate_and_increment(&record.token).unwrap();
+        let r2 = mgr.validate_and_increment(&record.token, None).unwrap();
         assert_eq!(r2.download_count, 1);
+    }
+
+    #[test]
+    fn test_password_protection() {
+        let mgr = ShareManager::new_in_memory();
+        let kind = ShareKind::File {
+            path: PathBuf::from("/tmp/test"),
+            size: 100,
+            hash: String::new(),
+        };
+        let record = mgr
+            .create_share(
+                kind,
+                None,
+                None,
+                "secret".to_string(),
+                Some("mypassword".to_string()),
+            )
+            .unwrap();
+
+        // 无密码应失败
+        let r1 = mgr.validate_and_increment(&record.token, None);
+        assert!(matches!(r1.unwrap_err(), ShareError::PasswordRequired(_)));
+
+        // 错误密码应失败
+        let r2 = mgr.validate_and_increment(&record.token, Some("wrong"));
+        assert!(matches!(r2.unwrap_err(), ShareError::PasswordIncorrect(_)));
+
+        // 正确密码应成功
+        let r3 = mgr.validate_and_increment(&record.token, Some("mypassword")).unwrap();
+        assert_eq!(r3.download_count, 1);
     }
 }

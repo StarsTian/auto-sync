@@ -16,11 +16,12 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use futures_util::stream;
+use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 
 use super::error::ShareError;
@@ -29,6 +30,12 @@ use super::templates;
 use crate::transfer::server::available_space;
 
 const DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024; // 64KB
+
+/// 查询参数：?pwd=xxx 用于密码校验
+#[derive(Deserialize)]
+pub struct PwdQuery {
+    pub pwd: Option<String>,
+}
 /// 目录递归最大深度（防 symlink 循环和深层嵌套栈溢出）
 const MAX_DIR_DEPTH: usize = 32;
 /// 目录文件数上限（防百万文件 OOM）
@@ -59,12 +66,13 @@ pub async fn health() -> impl IntoResponse {
 pub async fn download_handler(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
+    Query(query): Query<PwdQuery>,
 ) -> Response {
-    // 1. 原子校验 + 预扣下载次数（避免 TOCTOU 竞态）
-    //    validate_and_increment 在同一把写锁内完成校验+计数，保证原子性
-    let record = match state.manager.validate_and_increment(&token) {
+    let pwd = query.pwd.as_deref();
+    // 1. 原子校验 + 预扣下载次数（避免 TOCTOU 竞态）+ 密码校验
+    let record = match state.manager.validate_and_increment(&token, pwd) {
         Ok(r) => r,
-        Err(e) => return error_response(&e),
+        Err(e) => return error_response(&e, &token, "download"),
     };
 
     // 2. 根据 ShareKind 分发
@@ -95,10 +103,12 @@ pub async fn download_handler(
 pub async fn upload_form_handler(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
+    Query(query): Query<PwdQuery>,
 ) -> Response {
-    let record = match state.manager.validate(&token) {
+    let pwd = query.pwd.as_deref();
+    let record = match state.manager.validate_with_password(&token, pwd) {
         Ok(r) => r,
-        Err(e) => return error_response(&e),
+        Err(e) => return error_response(&e, &token, "upload"),
     };
     match record.kind {
         ShareKind::Upload { .. } => {
@@ -117,12 +127,14 @@ pub async fn upload_form_handler(
 pub async fn upload_receive_handler(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
+    Query(query): Query<PwdQuery>,
     mut multipart: Multipart,
 ) -> Response {
-    // 1. 校验 token
-    let record = match state.manager.validate(&token) {
+    // 1. 校验 token + 密码
+    let pwd = query.pwd.as_deref();
+    let record = match state.manager.validate_with_password(&token, pwd) {
         Ok(r) => r,
-        Err(e) => return error_response(&e),
+        Err(e) => return error_response(&e, &token, "upload"),
     };
     let (dir, allow_overwrite) = match record.kind {
         ShareKind::Upload { dir, allow_overwrite } => (dir, allow_overwrite),
@@ -366,55 +378,100 @@ async fn serve_file(path: &std::path::Path, label: &str) -> Response {
     (StatusCode::OK, headers, body).into_response()
 }
 
-/// 目录下载（流式输出 JSON，避免全量加载到内存）
+/// 目录下载（流式输出 HTML 文件列表，避免全量加载到内存）
 async fn serve_dir(path: &std::path::Path, label: &str) -> Response {
     let dir_name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| label.to_string());
 
-    // 流式构建 JSON：先写头部，再逐文件写入，避免 OOM
-    // 使用 async_stream 替代不可用的库，这里用 channel 方案
+    // 流式构建 HTML：先写头部，再逐文件写入表格行，避免 OOM
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(16);
 
     let base = path.to_path_buf();
+    let dir_name_for_html = dir_name.clone();
     tokio::spawn(async move {
-        let mut writer = JsonStreamWriter::new(tx);
-        writer.write_all(b"{\"name\":\"").await;
-        writer.write_all(&escape_json(&dir_name)).await;
-        writer.write_all(b"\",\"files\":[").await;
+        let mut writer = StreamWriter::new(tx);
+
+        // HTML 头部（深色主题，与上传表单风格一致）
+        let header = format!(
+            r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{name} - AutoSync 目录分享</title>
+<style>
+* {{ box-sizing: border-box; margin: 0; padding: 0; }}
+body {{ font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: #0f1117; color: #e4e6eb; min-height: 100vh; padding: 20px; }}
+.container {{ max-width: 800px; margin: 0 auto; }}
+.card {{ background: #1a1d27; border: 1px solid #2a2f3d; border-radius: 12px; padding: 32px; box-shadow: 0 8px 32px rgba(0,0,0,0.4); }}
+h1 {{ font-size: 20px; margin-bottom: 8px; color: #fff; }}
+.subtitle {{ color: #8b92a5; font-size: 13px; margin-bottom: 24px; }}
+table {{ width: 100%; border-collapse: collapse; }}
+th {{ text-align: left; padding: 10px 12px; font-size: 12px; color: #8b92a5; border-bottom: 1px solid #2a2f3d; font-weight: 600; text-transform: uppercase; }}
+td {{ padding: 10px 12px; font-size: 13px; border-bottom: 1px solid #2a2f3d; }}
+td.path {{ color: #e4e6eb; word-break: break-all; }}
+td.size {{ color: #8b92a5; text-align: right; white-space: nowrap; }}
+.truncated {{ margin-top: 16px; padding: 12px; background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: 8px; color: #f59e0b; font-size: 12px; }}
+.empty {{ text-align: center; padding: 40px; color: #8b92a5; font-size: 14px; }}
+</style>
+</head>
+<body>
+<div class="container">
+<div class="card">
+<h1>📂 {name}</h1>
+<div class="subtitle">目录文件清单</div>
+<table>
+<thead><tr><th>文件路径</th><th>大小</th></tr></thead>
+<tbody>"#,
+            name = escape_html(&dir_name_for_html)
+        );
+        writer.write_all(header.as_bytes()).await;
 
         let mut count = 0usize;
         let mut error_occurred = false;
         if let Err(e) = collect_dir_streaming(&base, &base, 0, &mut writer, &mut count).await {
-            // 收集出错时记录但继续关闭 JSON
             crate::logger::push_log("WARN", &format!("目录遍历出错: {e}"));
             error_occurred = true;
         }
 
-        writer.write_all(b"]").await;
-        if error_occurred {
-            writer.write_all(b",\"truncated\":true").await;
+        // HTML 尾部
+        writer.write_all(b"</tbody></table>").await;
+        if count == 0 && !error_occurred {
+            writer.write_all("<div class=\"empty\">此目录为空</div>".as_bytes()).await;
         }
-        writer.write_all(b"}").await;
+        if error_occurred {
+            writer
+                .write_all(
+                    "<div class=\"truncated\">⚠ 目录文件数过多或层级过深，列表已被截断。仅显示前 100,000 个文件。</div>".as_bytes(),
+                )
+                .await;
+        }
+        writer
+            .write_all(
+                format!("<div class=\"subtitle\" style=\"margin-top:16px\">共 {} 个文件</div>", count).as_bytes(),
+            )
+            .await;
+        writer.write_all(b"</div></div></body></html>").await;
         writer.close().await;
     });
 
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
         body,
     )
         .into_response()
 }
 
-/// 流式 JSON 写入器（包装 channel sender）
-struct JsonStreamWriter {
+/// 流式写入器（包装 channel sender）
+struct StreamWriter {
     tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
 }
 
-impl JsonStreamWriter {
+impl StreamWriter {
     fn new(tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>) -> Self {
         Self { tx }
     }
@@ -431,12 +488,12 @@ impl JsonStreamWriter {
     }
 }
 
-/// 递归收集目录文件，流式写入 JSON（不跟随 symlink，有深度和数量限制）
+/// 递归收集目录文件，流式写入 HTML 表格行（不跟随 symlink，有深度和数量限制）
 async fn collect_dir_streaming(
     base: &std::path::Path,
     dir: &std::path::Path,
     depth: usize,
-    writer: &mut JsonStreamWriter,
+    writer: &mut StreamWriter,
     count: &mut usize,
 ) -> std::io::Result<()> {
     if depth > MAX_DIR_DEPTH {
@@ -447,7 +504,6 @@ async fn collect_dir_streaming(
     }
 
     let mut reader = tokio::fs::read_dir(dir).await?;
-    let mut first = true;
     while let Some(entry) = reader.next_entry().await? {
         if *count >= MAX_DIR_FILES {
             return Err(std::io::Error::new(
@@ -467,16 +523,14 @@ async fn collect_dir_streaming(
         } else if file_type.is_file() {
             if let Ok(meta) = entry.metadata().await {
                 if let Ok(rel) = path.strip_prefix(base) {
-                    if !first {
-                        writer.write_all(b",").await;
-                    }
-                    first = false;
                     let rel_str = rel.to_string_lossy();
-                    writer.write_all(b"{\"path\":\"").await;
-                    writer.write_all(&escape_json(&rel_str)).await;
-                    writer.write_all(b"\",\"size\":").await;
-                    writer.write_all(meta.len().to_string().as_bytes()).await;
-                    writer.write_all(b"}").await;
+                    let size_str = format_file_size(meta.len());
+                    let row = format!(
+                        "<tr><td class=\"path\">{path}</td><td class=\"size\">{size}</td></tr>",
+                        path = escape_html(&rel_str),
+                        size = size_str,
+                    );
+                    writer.write_all(row.as_bytes()).await;
                     *count += 1;
                 }
             }
@@ -485,27 +539,51 @@ async fn collect_dir_streaming(
     Ok(())
 }
 
-/// JSON 字符串转义
-fn escape_json(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() + 8);
+/// HTML 字符串转义（防 XSS）
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
         match c {
-            '"' => out.extend_from_slice(b"\\\""),
-            '\\' => out.extend_from_slice(b"\\\\"),
-            '\n' => out.extend_from_slice(b"\\n"),
-            '\r' => out.extend_from_slice(b"\\r"),
-            '\t' => out.extend_from_slice(b"\\t"),
-            c if (c as u32) < 0x20 => {
-                out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
-            }
-            c => out.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes()),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            c => out.push(c),
         }
     }
     out
 }
 
+/// 格式化文件大小为人类可读字符串
+fn format_file_size(b: u64) -> String {
+    if b < 1024 {
+        format!("{} B", b)
+    } else if b < 1048576 {
+        format!("{:.1} KB", b as f64 / 1024.0)
+    } else if b < 1073741824 {
+        format!("{:.1} MB", b as f64 / 1048576.0)
+    } else {
+        format!("{:.2} GB", b as f64 / 1073741824.0)
+    }
+}
+
 /// 错误响应
-fn error_response(e: &ShareError) -> Response {
+/// `kind` = "download" 或 "upload"，决定密码输入页提交后跳转的路径前缀
+fn error_response(e: &ShareError, token: &str, kind: &str) -> Response {
+    // 密码相关错误：返回密码输入页（200，而非错误页）
+    match e {
+        ShareError::PasswordRequired(_) => {
+            let html = templates::password_input_page(token, kind);
+            return (StatusCode::OK, Html(html)).into_response();
+        }
+        ShareError::PasswordIncorrect(_) => {
+            let html = templates::password_input_page(token, kind);
+            return (StatusCode::UNAUTHORIZED, Html(html)).into_response();
+        }
+        _ => {}
+    }
+
     let (status, msg) = match e {
         ShareError::NotFound(_) => (StatusCode::NOT_FOUND, "分享链接不存在或已被删除"),
         ShareError::Expired(_) => (StatusCode::GONE, "分享链接已过期"),
