@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.0] - 2026-07-10
+
+### Added
+
+- **分享链接密码保护**: 下载和上传链接支持设置访问密码，密码错误时返回密码输入页面
+- **目录下载 HTML 文件列表**: 目录分享链接返回带深色主题样式的 HTML 页面（文件路径、大小、总数统计），替代原始 JSON 输出
+- **上传实时进度**: 上传表单使用 XHR 实时显示上传百分比进度
+- **上传成功再次上传**: 上传成功页面新增"再次上传"按钮，快速返回上传表单
+- **功能引导卡片**: 分享服务未启动时显示 6 项功能亮点引导
+- **消息通知 Toast**: 操作结果以彩色 Toast 提示（绿色成功/红色失败/黄色警告）
+- **创建分享文件大小显示**: 选择文件或目录后显示大小信息
+- **分享列表文件路径**: 每条记录显示对应文件/目录路径，便于识别
+- **SelectableLabel 样式**: 分享类型和过期预设改用可选中标签样式，替代单选按钮
+- **HTML XSS 转义**: 目录列表 HTML 输出增加转义防护
+- **macOS 打包脚本自动清理残留挂载**: 避免上次构建失败导致 hdiutil 报"资源忙"
+
+### Fixed
+
+- **上传链接密码表单路由错误**: `error_response` 硬编码 "download"，导致上传链接的密码表单错误提交到下载路径
+- **egui 0.27 二维码显示 API 不兼容**: `ui.image` 只接受 1 个参数，改用 `Image::fit_to_exact_size`
+- **测试 Config 缺少定时同步字段**: 3 处测试初始化缺少 `scheduled_sync_enabled` 和 `scheduled_sync_interval_min`
+- **CI MSI 构建失败阻断发布**: WiX Toolset 安装步骤添加 `continue-on-error`，MSI 失败不阻断 EXE/DMG 发布
+
 ## [0.2.0] - 2026-07-08
 
 ### Added
