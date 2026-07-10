@@ -2092,7 +2092,7 @@ impl AutosyncApp {
             .get(self.share_selected_ip)
             .cloned()
             .unwrap_or_else(|| "127.0.0.1".to_string());
-        format!("http://{}:{}/{}{}", host, self.share_server_port, prefix, token)
+        format!("http://{}:{}/{}/{}", host, self.share_server_port, prefix, token)
     }
 
     /// 开始下载更新安装包

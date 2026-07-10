@@ -36,6 +36,14 @@ const DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024; // 64KB
 pub struct PwdQuery {
     pub pwd: Option<String>,
 }
+
+/// 查询参数（目录下载）：?pwd=xxx &file=相对路径 &zip=1
+#[derive(Deserialize)]
+pub struct DirQuery {
+    pub pwd: Option<String>,
+    pub file: Option<String>,
+    pub zip: Option<String>,
+}
 /// 目录递归最大深度（防 symlink 循环和深层嵌套栈溢出）
 const MAX_DIR_DEPTH: usize = 32;
 /// 目录文件数上限（防百万文件 OOM）
@@ -66,7 +74,7 @@ pub async fn health() -> impl IntoResponse {
 pub async fn download_handler(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
-    Query(query): Query<PwdQuery>,
+    Query(query): Query<DirQuery>,
 ) -> Response {
     let pwd = query.pwd.as_deref();
     // 1. 原子校验 + 预扣下载次数（避免 TOCTOU 竞态）+ 密码校验
@@ -79,7 +87,15 @@ pub async fn download_handler(
     //    若分发失败（文件不存在等），回滚下载计数
     let result = match &record.kind {
         ShareKind::File { path, .. } => serve_file(path, &record.label).await,
-        ShareKind::Dir { path, .. } => serve_dir(path, &record.label).await,
+        ShareKind::Dir { path, .. } => {
+            if query.zip.is_some() {
+                serve_dir_zip(path, &record.label).await
+            } else if let Some(rel) = &query.file {
+                serve_dir_file(path, rel).await
+            } else {
+                serve_dir(path, &record.label, &token).await
+            }
+        }
         ShareKind::Upload { .. } => {
             // 上传类型不提供下载，回滚计数
             state.manager.decrement_download(&token).ok();
@@ -379,7 +395,7 @@ async fn serve_file(path: &std::path::Path, label: &str) -> Response {
 }
 
 /// 目录下载（流式输出 HTML 文件列表，避免全量加载到内存）
-async fn serve_dir(path: &std::path::Path, label: &str) -> Response {
+async fn serve_dir(path: &std::path::Path, label: &str, token: &str) -> Response {
     let dir_name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -390,6 +406,7 @@ async fn serve_dir(path: &std::path::Path, label: &str) -> Response {
 
     let base = path.to_path_buf();
     let dir_name_for_html = dir_name.clone();
+    let token_owned = token.to_string();
     tokio::spawn(async move {
         let mut writer = StreamWriter::new(tx);
 
@@ -413,6 +430,10 @@ th {{ text-align: left; padding: 10px 12px; font-size: 12px; color: #8b92a5; bor
 td {{ padding: 10px 12px; font-size: 13px; border-bottom: 1px solid #2a2f3d; }}
 td.path {{ color: #e4e6eb; word-break: break-all; }}
 td.size {{ color: #8b92a5; text-align: right; white-space: nowrap; }}
+a.dl {{ color: #4a9eff; text-decoration: none; }}
+a.dl:hover {{ text-decoration: underline; }}
+.zip-btn {{ display: inline-block; background: #4a9eff; color: #fff !important; text-decoration: none; padding: 10px 20px; border-radius: 8px; font-size: 13px; margin-bottom: 24px; }}
+.zip-btn:hover {{ background: #6bb0ff; }}
 .truncated {{ margin-top: 16px; padding: 12px; background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: 8px; color: #f59e0b; font-size: 12px; }}
 .empty {{ text-align: center; padding: 40px; color: #8b92a5; font-size: 14px; }}
 </style>
@@ -422,16 +443,18 @@ td.size {{ color: #8b92a5; text-align: right; white-space: nowrap; }}
 <div class="card">
 <h1>📂 {name}</h1>
 <div class="subtitle">目录文件清单</div>
+<a href="/d/{token}?zip=1" class="zip-btn">📦 下载全部 (ZIP)</a>
 <table>
 <thead><tr><th>文件路径</th><th>大小</th></tr></thead>
 <tbody>"#,
-            name = escape_html(&dir_name_for_html)
+            name = escape_html(&dir_name_for_html),
+            token = escape_html(&token_owned)
         );
         writer.write_all(header.as_bytes()).await;
 
         let mut count = 0usize;
         let mut error_occurred = false;
-        if let Err(e) = collect_dir_streaming(&base, &base, 0, &mut writer, &mut count).await {
+        if let Err(e) = collect_dir_streaming(&base, &base, 0, &mut writer, &mut count, &token_owned).await {
             crate::logger::push_log("WARN", &format!("目录遍历出错: {e}"));
             error_occurred = true;
         }
@@ -466,6 +489,188 @@ td.size {{ color: #8b92a5; text-align: right; white-space: nowrap; }}
         .into_response()
 }
 
+/// 目录内单文件下载（带路径穿越防护）
+async fn serve_dir_file(base: &std::path::Path, rel: &str) -> Response {
+    // 1. 安全校验：规范化路径，确保仍在 base 之下
+    //    关键：防止 "../" 穿越和符号链接逃逸
+    //    方案：先词法归一化（不要求文件存在）检测 ".." 穿越，再 canonicalize 检测 symlink
+    let base_canon = match std::fs::canonicalize(base) {
+        Ok(p) => p,
+        Err(_) => return error_400("目录不存在"),
+    };
+    let target = base_canon.join(rel);
+    let target_norm = normalize_path(&target);
+    // 词法归一化后若逃出 base，说明含 "../" 穿越意图
+    if !target_norm.starts_with(&base_canon) {
+        return error_400("路径不合法");
+    }
+    // 2. canonicalize 解析 symlink；若不存在返回 404，若逃出 base 返回 400
+    let target_canon = match std::fs::canonicalize(&target_norm) {
+        Ok(p) => p,
+        Err(_) => return error_404("文件不存在"),
+    };
+    if !target_canon.starts_with(&base_canon) {
+        return error_400("路径不合法");
+    }
+    if !target_canon.is_file() {
+        return error_400("不是文件");
+    }
+    // 3. 复用 serve_file 下载
+    serve_file(&target_canon, "").await
+}
+
+/// 词法归一化路径：消除 "." 和 ".." 组件（不要求文件存在，不解析 symlink）
+fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // 仅当末尾是普通组件时才 pop，否则保留 ".." 以便后续判断逃逸
+                match result.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        result.pop();
+                    }
+                    Some(Component::RootDir) => {}
+                    _ => {
+                        result.push("..");
+                    }
+                }
+            }
+            c => result.push(c.as_os_str()),
+        }
+    }
+    result
+}
+
+/// 目录打包 ZIP 流式下载
+async fn serve_dir_zip(path: &std::path::Path, label: &str) -> Response {
+    let dir_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| label.to_string());
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(16);
+    let base = path.to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        // zip crate 的 ZipWriter 需要 Write + Seek；ChannelWriter 无法 Seek，
+        // 因此先在内存中用 Cursor<Vec<u8>> 完成打包（支持 Seek），再分块流式发送。
+        // spawn_blocking 保证同步 IO 不阻塞 async runtime。
+        let cursor = std::io::Cursor::new(Vec::<u8>::new());
+        let mut zip = zip::ZipWriter::new(cursor);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        let mut count = 0usize;
+
+        fn add_dir_to_zip(
+            base: &std::path::Path,
+            dir: &std::path::Path,
+            zip: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>,
+            options: &zip::write::SimpleFileOptions,
+            count: &mut usize,
+            depth: usize,
+        ) -> std::io::Result<()> {
+            if depth > MAX_DIR_DEPTH {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("目录深度超过上限 {}", MAX_DIR_DEPTH),
+                ));
+            }
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let ft = entry.file_type()?;
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    add_dir_to_zip(base, &path, zip, options, count, depth + 1)?;
+                } else if ft.is_file() {
+                    if *count >= MAX_DIR_FILES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            format!("文件数超过上限 {}", MAX_DIR_FILES),
+                        ));
+                    }
+                    let rel = path.strip_prefix(base).map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+                    })?;
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    zip.start_file(&rel_str, *options).map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+                    })?;
+                    let mut f = std::fs::File::open(&path)?;
+                    std::io::copy(&mut f, zip)?;
+                    *count += 1;
+                }
+            }
+            Ok(())
+        }
+
+        let mut had_error = false;
+        if let Err(e) = add_dir_to_zip(&base, &base, &mut zip, &options, &mut count, 0) {
+            crate::logger::push_log("WARN", &format!("ZIP 打包出错: {e}"));
+            had_error = true;
+        }
+        // finish() 返回内部 Cursor<Vec<u8>>；仅在没有错误时发送数据
+        match zip.finish() {
+            Ok(cursor) => {
+                if !had_error {
+                    let data = cursor.into_inner();
+                    // 分块流式发送，避免一次性发送超大 Vec
+                    let chunk_size = 64 * 1024;
+                    for chunk in data.chunks(chunk_size) {
+                        if tx.blocking_send(Ok(chunk.to_vec())).is_err() {
+                            // 客户端已断开
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                crate::logger::push_log("WARN", &format!("ZIP finish 出错: {e}"));
+            }
+        }
+        // tx drop 自动关闭流
+    });
+
+    let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let disposition = format!("attachment; filename*=UTF-8''{}.zip", url_encode(&dir_name));
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&disposition).unwrap(),
+    );
+
+    (StatusCode::OK, headers, body).into_response()
+}
+
+/// 400 错误响应
+fn error_400(msg: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Html(templates::error_page(400, msg)),
+    )
+        .into_response()
+}
+
+/// 404 错误响应
+fn error_404(msg: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Html(templates::error_page(404, msg)),
+    )
+        .into_response()
+}
+
 /// 流式写入器（包装 channel sender）
 struct StreamWriter {
     tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
@@ -495,6 +700,7 @@ async fn collect_dir_streaming(
     depth: usize,
     writer: &mut StreamWriter,
     count: &mut usize,
+    token: &str,
 ) -> std::io::Result<()> {
     if depth > MAX_DIR_DEPTH {
         return Err(std::io::Error::new(
@@ -519,14 +725,16 @@ async fn collect_dir_streaming(
             continue;
         }
         if file_type.is_dir() {
-            Box::pin(collect_dir_streaming(base, &path, depth + 1, writer, count)).await?;
+            Box::pin(collect_dir_streaming(base, &path, depth + 1, writer, count, token)).await?;
         } else if file_type.is_file() {
             if let Ok(meta) = entry.metadata().await {
                 if let Ok(rel) = path.strip_prefix(base) {
                     let rel_str = rel.to_string_lossy();
                     let size_str = format_file_size(meta.len());
                     let row = format!(
-                        "<tr><td class=\"path\">{path}</td><td class=\"size\">{size}</td></tr>",
+                        "<tr><td class=\"path\"><a class=\"dl\" href=\"/d/{token}?file={file}\">{path}</a></td><td class=\"size\">{size}</td></tr>",
+                        token = escape_html(token),
+                        file = url_encode(&rel_str),
                         path = escape_html(&rel_str),
                         size = size_str,
                     );

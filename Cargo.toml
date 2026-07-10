@@ -43,6 +43,7 @@ tower-http = { version = "0.5", features = ["cors", "limit"] }
 rand = "0.8"
 tokio-stream = "0.1"
 qrcode = "0.14"
+zip = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.54", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }

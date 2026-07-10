@@ -41,7 +41,17 @@ fi
 # 4. 打包为 DMG
 echo "==> [3/4] 创建 DMG：${DMG_PATH}"
 mkdir -p dist
-# 若已存在旧 DMG 则删除，-ov 会覆盖；这里显式删除避免交互
+
+# 清理可能残留的挂载（上次构建失败/中断时 DMG 仍挂载，导致 hdiutil create 报"资源忙"）
+EXISTING_MOUNTS=$(hdiutil info | grep "${DMG_NAME}" | grep "^/dev/" | awk '{print $1}' || true)
+if [ -n "$EXISTING_MOUNTS" ]; then
+    echo "    检测到残留挂载，正在卸载..."
+    echo "$EXISTING_MOUNTS" | while read -r dev; do
+        hdiutil detach "$dev" -force 2>/dev/null || true
+    done
+fi
+
+# 若已存在旧 DMG 则删除
 rm -f "$DMG_PATH"
 hdiutil create -volname "$APP_NAME" -srcfolder "$APP_PATH" -ov -format UDZO "$DMG_PATH"
 
