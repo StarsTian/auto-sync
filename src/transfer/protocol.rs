@@ -15,6 +15,7 @@
 //   接收方 → 发送方: Ready, Accept(offset=0), Done
 
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -46,11 +47,14 @@ pub enum TransferMessage {
         protocol_version: u16,
     },
     /// 接收方 → 发送方：握手应答，告知是否接受与保存目录
+    /// protocol_version 用于发送方判断对端支持的协议特性（如分块模式）
     #[serde(rename = "ready")]
     Ready {
         accept: bool,
         save_dir: String,
         device_name: String,
+        #[serde(default)]
+        protocol_version: u16,
     },
     /// 发送方 → 接收方：文件元数据（含 xxh3 哈希用于校验）
     #[serde(rename = "file_meta")]
@@ -106,7 +110,11 @@ impl FileMeta {
         if !use_chunks || file_size < CHUNK_THRESHOLD {
             return 0;
         }
-        (file_size + CHUNK_SIZE - 1) / CHUNK_SIZE
+        // G15: 使用 checked_add 防止 file_size 接近 u64::MAX 时溢出
+        file_size
+            .checked_add(CHUNK_SIZE - 1)
+            .map(|s| s / CHUNK_SIZE)
+            .unwrap_or(u64::MAX)
     }
 }
 
@@ -171,8 +179,21 @@ where
     Ok(msg)
 }
 
+/// 带超时的帧读取：防止恶意对端建立连接后不发数据导致永久阻塞
+pub async fn read_frame_timeout<R>(r: &mut R, timeout: Duration) -> Result<TransferMessage>
+where
+    R: AsyncRead + Unpin,
+{
+    tokio::time::timeout(timeout, read_frame(r))
+        .await
+        .map_err(|_| TransferError::Timeout)?
+}
+
 /// 计算文件 xxh3 哈希，返回 "xxh3:<hex>" 格式字符串。
 /// 流式 8KB 缓冲，避免大文件 OOM。
+///
+/// 安全提示：xxh3 是非加密哈希，仅用于意外损坏检测，不防恶意篡改。
+/// 在无认证的场景下，攻击者可构造相同哈希的不同数据。
 pub fn compute_file_hash(path: &Path) -> Result<String> {
     use std::io::Read;
     let f = std::fs::File::open(path)?;
@@ -196,6 +217,7 @@ pub fn compute_chunk_hash(data: &[u8]) -> String {
 }
 
 /// 计算文件指定范围 [offset, offset+len) 的 xxh3 哈希
+#[allow(dead_code)]
 pub fn compute_range_hash(path: &Path, offset: u64, len: u64) -> Result<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
@@ -231,6 +253,7 @@ mod tests {
                 accept: true,
                 save_dir: "/tmp".into(),
                 device_name: "B".into(),
+                protocol_version: 2,
             },
             TransferMessage::FileMeta(FileMeta {
                 name: "x.txt".into(),

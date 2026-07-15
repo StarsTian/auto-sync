@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0] - 2026-07-15
+
+### Added
+
+- **屏幕投屏共享**: 基于 WebRTC (webrtc-rs) 实现局域网内一对多屏幕投屏，支持音视频同步与文字聊天
+  - 屏幕画面捕获 (scap) + VP8 编码 (libvpx)
+  - 系统音频捕获 (cpal) + Opus 编码 (libopus)
+  - mDNS 设备发现 + TCP 信令协商
+  - 接收方 egui 纹理渲染 + cpal 音频播放
+  - WebRTC DataChannel 实时文字聊天
+- **投屏页面**: 新增侧栏投屏 Tab，含发送方/接收方模式切换、显示器/帧率/码率设置、观众列表、统计面板、聊天历史
+- **Docker 跨平台构建**: 新增 Linux 和 Windows 的 Dockerfile 构建脚本
+- **统一打包脚本**: 新增 `scripts/build-all.sh` 一键构建多平台安装包
+
+### Changed
+
+- 侧栏导航新增 ScreenShare 页面入口
+- Tab 枚举新增 ScreenShare 变体
+
 ## [0.3.0] - 2026-07-10
 
 ### Added

@@ -17,8 +17,8 @@ use tokio::net::TcpStream;
 use super::discovery::DiscoveredDevice;
 use super::error::{Result, TransferError};
 use super::protocol::{
-    compute_chunk_hash, compute_file_hash, read_frame, write_frame, FileMeta, TransferDirection,
-    TransferMessage, TransferStats, CHUNK_SIZE,
+    compute_chunk_hash, compute_file_hash, read_frame_timeout, write_frame, FileMeta,
+    TransferDirection, TransferMessage, TransferStats, CHUNK_SIZE,
 };
 use super::TransferProgress;
 use crate::sync_engine::SyncCancel;
@@ -27,6 +27,45 @@ const SEND_BUF_SIZE: usize = 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CHUNK_RETRIES: u32 = 3;
+/// 握手阶段读超时（秒）
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 传输阶段读超时（秒）：等待 Accept/ChunkAck/Done
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 设置 TCP keepalive（公开接口，供 netbird 模块复用）
+/// 仅 unix 平台生效，Windows 为空操作
+#[cfg(unix)]
+pub fn set_tcp_keepalive(stream: &TcpStream) {
+    use std::os::unix::io::AsRawFd;
+    use libc::{setsockopt, IPPROTO_TCP, SOL_SOCKET, SO_KEEPALIVE};
+    // macOS 使用 TCP_KEEPALIVE，Linux/其他 unix 使用 TCP_KEEPIDLE（语义相同）
+    #[cfg(target_os = "macos")]
+    use libc::TCP_KEEPALIVE;
+    #[cfg(not(target_os = "macos"))]
+    use libc::TCP_KEEPIDLE as TCP_KEEPALIVE;
+    let fd = stream.as_raw_fd();
+    let on: libc::c_int = 1;
+    unsafe {
+        setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_KEEPALIVE,
+            &on as *const _ as *const _,
+            std::mem::size_of::<libc::c_int>() as _,
+        );
+        let idle: libc::c_int = 30;
+        setsockopt(
+            fd,
+            IPPROTO_TCP,
+            TCP_KEEPALIVE,
+            &idle as *const _ as *const _,
+            std::mem::size_of::<libc::c_int>() as _,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+pub fn set_tcp_keepalive(_stream: &TcpStream) {}
 
 pub fn start_send(
     target: DiscoveredDevice,
@@ -35,6 +74,10 @@ pub fn start_send(
     result_tx: crossbeam_channel::Sender<TransferStats>,
     cancel: SyncCancel,
 ) {
+    // 预留副本，用于线程 spawn 失败时上报错误
+    let err_target_name = target.name.clone();
+    let err_files = files.clone();
+    let err_result_tx = result_tx.clone();
     thread::Builder::new()
         .name("transfer-sender".to_string())
         .spawn(move || {
@@ -61,6 +104,19 @@ pub fn start_send(
             rt.block_on(async move {
                 let stats = run_send(target, files, &progress_tx, &cancel).await;
                 let _ = result_tx.send(stats);
+            });
+        })
+        .map_err(|e| {
+            crate::logger::push_log("ERROR", &format!("启动发送线程失败: {e}"));
+            let _ = err_result_tx.send(TransferStats {
+                direction: TransferDirection::Send,
+                peer_device: err_target_name,
+                files_failed: err_files.len() as u64,
+                failures: err_files
+                    .iter()
+                    .map(|p| (p.clone(), format!("启动发送线程失败: {e}")))
+                    .collect(),
+                ..Default::default()
             });
         })
         .ok();
@@ -113,30 +169,7 @@ async fn run_send(
         }
     };
     let _ = stream.set_nodelay(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        use libc::{setsockopt, IPPROTO_TCP, SOL_SOCKET, SO_KEEPALIVE, TCP_KEEPALIVE};
-        let fd = stream.as_raw_fd();
-        let on: libc::c_int = 1;
-        unsafe {
-            setsockopt(
-                fd,
-                SOL_SOCKET,
-                SO_KEEPALIVE,
-                &on as *const _ as *const _,
-                std::mem::size_of::<libc::c_int>() as _,
-            );
-            let idle: libc::c_int = 30;
-            setsockopt(
-                fd,
-                IPPROTO_TCP,
-                TCP_KEEPALIVE,
-                &idle as *const _ as *const _,
-                std::mem::size_of::<libc::c_int>() as _,
-            );
-        }
-    }
+    set_tcp_keepalive(&stream);
     crate::logger::push_log("INFO", &format!("已连接到 {}", target.name));
     let (mut reader, mut writer) = stream.into_split();
 
@@ -154,12 +187,12 @@ async fn run_send(
         stats.files_failed = files.len() as u64;
         return stats;
     }
-    let (peer_accept, peer_version) = match read_frame(&mut reader).await {
+    let (peer_accept, peer_version) = match read_frame_timeout(&mut reader, HANDSHAKE_TIMEOUT).await {
         Ok(TransferMessage::Ready {
             accept,
-            device_name: _,
+            protocol_version: peer_ver,
             ..
-        }) => (accept, protocol_version),
+        }) => (accept, peer_ver),
         Ok(_) => {
             crate::logger::push_log("ERROR", "期望 Ready 信令");
             stats.files_failed = files.len() as u64;
@@ -262,11 +295,19 @@ async fn send_one_file(
 
     write_frame(writer, &TransferMessage::FileMeta(meta.clone())).await?;
 
-    let accept = read_frame(reader).await?;
+    let accept = read_frame_timeout(reader, TRANSFER_TIMEOUT).await?;
     let resume_offset = match accept {
         TransferMessage::Accept { offset } => offset,
         _ => return Err(TransferError::Protocol("期望 Accept 信令".to_string())),
     };
+
+    // 校验续传偏移不超过文件大小，防止恶意/异常对端返回超大 offset 导致 seek 越界
+    if resume_offset > meta.size {
+        return Err(TransferError::Protocol(format!(
+            "续传偏移 {} 超过文件大小 {}",
+            resume_offset, meta.size
+        )));
+    }
 
     if resume_offset > 0 {
         crate::logger::push_log(
@@ -322,11 +363,16 @@ async fn send_file_chunked(
     resume_offset: u64,
 ) -> Result<u64> {
     let start_chunk = (resume_offset / CHUNK_SIZE) as usize;
+    // H4: seek 到块对齐位置 start_chunk * CHUNK_SIZE，而非 resume_offset
+    // resume_offset 可能非块对齐，若直接 seek 会导致发送的数据与接收方期望的分块哈希不匹配
+    let seek_pos = (start_chunk as u64)
+        .checked_mul(CHUNK_SIZE)
+        .unwrap_or(meta.size);
     let mut file = tokio::fs::File::open(path).await?;
-    file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
+    file.seek(std::io::SeekFrom::Start(seek_pos)).await?;
 
     let mut buf = vec![0u8; CHUNK_SIZE as usize];
-    let mut processed: u64 = resume_offset;
+    let mut processed: u64 = seek_pos;
     let mut bytes_sent: u64 = 0;
     let mut last_progress = Instant::now();
 
@@ -338,11 +384,19 @@ async fn send_file_chunked(
         let chunk_offset = chunk_idx as u64 * CHUNK_SIZE;
         let chunk_len = ((meta.size - chunk_offset).min(CHUNK_SIZE)) as usize;
 
-        let n = file.read(&mut buf[..chunk_len]).await?;
-        if n == 0 {
+        // G18: 循环读取填满分块缓冲区，防止 read 返回不完整数据导致空洞
+        let mut total_read = 0usize;
+        while total_read < chunk_len {
+            let n = file.read(&mut buf[total_read..chunk_len]).await?;
+            if n == 0 {
+                break;
+            }
+            total_read += n;
+        }
+        if total_read == 0 {
             break;
         }
-        let chunk_data = &buf[..n];
+        let chunk_data = &buf[..total_read];
         let chunk_hash = compute_chunk_hash(chunk_data);
 
         let mut retries = 0u32;
@@ -356,7 +410,7 @@ async fn send_file_chunked(
                 &TransferMessage::Chunk {
                     index: chunk_idx as u64,
                     offset: chunk_offset,
-                    size: n as u32,
+                    size: total_read as u32,
                     hash: chunk_hash.clone(),
                 },
             )
@@ -364,7 +418,7 @@ async fn send_file_chunked(
             writer.write_all(chunk_data).await?;
             writer.flush().await?;
 
-            let ack = read_frame(reader).await?;
+            let ack = read_frame_timeout(reader, TRANSFER_TIMEOUT).await?;
             match ack {
                 TransferMessage::ChunkAck {
                     index,
@@ -407,8 +461,8 @@ async fn send_file_chunked(
             }
         }
 
-        processed += n as u64;
-        bytes_sent += n as u64;
+        processed += total_read as u64;
+        bytes_sent += total_read as u64;
 
         if last_progress.elapsed() >= PROGRESS_INTERVAL || processed >= meta.size {
             last_progress = Instant::now();
@@ -423,7 +477,7 @@ async fn send_file_chunked(
         }
     }
 
-    let done = read_frame(reader).await?;
+    let done = read_frame_timeout(reader, TRANSFER_TIMEOUT).await?;
     match done {
         TransferMessage::Done {
             success,
@@ -486,7 +540,7 @@ async fn send_file_stream(
 
     let bytes_sent = processed - resume_offset;
 
-    let done = read_frame(reader).await?;
+    let done = read_frame_timeout(reader, TRANSFER_TIMEOUT).await?;
     match done {
         TransferMessage::Done {
             success,

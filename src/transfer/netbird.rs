@@ -18,7 +18,7 @@ use tokio::net::TcpStream;
 
 use super::error::{Result, TransferError};
 use super::protocol::{
-    compute_chunk_hash, compute_file_hash, read_frame, write_frame, FileMeta,
+    compute_chunk_hash, compute_file_hash, read_frame_timeout, write_frame, FileMeta,
     TransferDirection, TransferMessage, TransferStats, CHUNK_SIZE,
 };
 use super::TransferProgress;
@@ -35,6 +35,12 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
 /// 分块最大重试次数
 const MAX_CHUNK_RETRIES: u32 = 3;
+
+/// 握手阶段读超时（秒）
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 传输阶段读超时（秒）：等待 Accept/ChunkAck/Done
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// NetBird 设备信息（用户手动输入）
 #[derive(Debug, Clone)]
@@ -121,6 +127,23 @@ async fn run_netbird_send(
     let addr = format!("{}:{}", target.overlay_ip, target.port);
     crate::logger::push_log("INFO", &format!("通过 NetBird 连接: {}", addr));
 
+    // 校验 overlay IP 是否在 NetBird 地址段 100.64.0.0/10（100.64.0.0 - 100.127.255.255）
+    // 防止用户误输入公网 IP 导致明文传输
+    if let Ok(ip) = target.overlay_ip.parse::<std::net::IpAddr>() {
+        if let std::net::IpAddr::V4(v4) = ip {
+            let octets = v4.octets();
+            if !(octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127) {
+                crate::logger::push_log(
+                    "WARN",
+                    &format!(
+                        "IP {} 不在 NetBird overlay 地址段(100.64.0.0/10)，数据可能未经加密传输",
+                        target.overlay_ip
+                    ),
+                );
+            }
+        }
+    }
+
     let stream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
@@ -140,10 +163,22 @@ async fn run_netbird_send(
                 &format!("连接 {} 超时（{}秒）", addr, CONNECT_TIMEOUT.as_secs()),
             );
             stats.files_failed = files.len() as u64;
+            stats.failures = files
+                .iter()
+                .map(|p| {
+                    (
+                        p.clone(),
+                        format!("连接超时（{}秒）", CONNECT_TIMEOUT.as_secs()),
+                    )
+                })
+                .collect();
+            stats.truncated_failures = stats.failures.len().saturating_sub(1000) as u64;
+            stats.failures.truncate(1000);
             return stats;
         }
     };
     let _ = stream.set_nodelay(true);
+    super::sender::set_tcp_keepalive(&stream);
 
     crate::logger::push_log("INFO", &format!("已连接到 {}", target.name));
     let (mut reader, mut writer) = stream.into_split();
@@ -164,8 +199,8 @@ async fn run_netbird_send(
         return stats;
     }
 
-    let peer_accept = match read_frame(&mut reader).await {
-        Ok(TransferMessage::Ready { accept, .. }) => accept,
+    let (peer_accept, peer_version) = match read_frame_timeout(&mut reader, HANDSHAKE_TIMEOUT).await {
+        Ok(TransferMessage::Ready { accept, protocol_version: peer_ver, .. }) => (accept, peer_ver),
         Ok(_) => {
             crate::logger::push_log("ERROR", "期望 Ready 信令");
             stats.files_failed = files.len() as u64;
@@ -184,7 +219,7 @@ async fn run_netbird_send(
         return stats;
     }
 
-    let use_chunks = protocol_version >= 2;
+    let use_chunks = peer_version >= 2;
     let total = files.len() as u64;
 
     for (idx, path) in files.iter().enumerate() {
@@ -263,11 +298,19 @@ async fn send_one_file(
 
     write_frame(writer, &TransferMessage::FileMeta(meta.clone())).await?;
 
-    let accept = read_frame(reader).await?;
+    let accept = read_frame_timeout(reader, TRANSFER_TIMEOUT).await?;
     let resume_offset = match accept {
         TransferMessage::Accept { offset } => offset,
         _ => return Err(TransferError::Protocol("期望 Accept 信令".to_string())),
     };
+
+    // 校验续传偏移不超过文件大小，防止恶意/异常对端返回超大 offset 导致 seek 越界
+    if resume_offset > meta.size {
+        return Err(TransferError::Protocol(format!(
+            "续传偏移 {} 超过文件大小 {}",
+            resume_offset, meta.size
+        )));
+    }
 
     if meta.chunk_count > 0 {
         send_file_chunked(
@@ -295,11 +338,15 @@ async fn send_file_chunked(
     resume_offset: u64,
 ) -> Result<u64> {
     let start_chunk = (resume_offset / CHUNK_SIZE) as usize;
+    // H4: seek 到块对齐位置 start_chunk * CHUNK_SIZE，而非 resume_offset
+    let seek_pos = (start_chunk as u64)
+        .checked_mul(CHUNK_SIZE)
+        .unwrap_or(meta.size);
     let mut file = tokio::fs::File::open(path).await?;
-    file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
+    file.seek(std::io::SeekFrom::Start(seek_pos)).await?;
 
     let mut buf = vec![0u8; CHUNK_SIZE as usize];
-    let mut processed: u64 = resume_offset;
+    let mut processed: u64 = seek_pos;
     let mut bytes_sent: u64 = 0;
     let mut last_progress = std::time::Instant::now();
 
@@ -311,11 +358,19 @@ async fn send_file_chunked(
         let chunk_offset = chunk_idx as u64 * CHUNK_SIZE;
         let chunk_len = ((meta.size - chunk_offset).min(CHUNK_SIZE)) as usize;
 
-        let n = file.read(&mut buf[..chunk_len]).await?;
-        if n == 0 {
+        // G18: 循环读取填满分块缓冲区，防止 read 返回不完整数据导致空洞
+        let mut total_read = 0usize;
+        while total_read < chunk_len {
+            let n = file.read(&mut buf[total_read..chunk_len]).await?;
+            if n == 0 {
+                break;
+            }
+            total_read += n;
+        }
+        if total_read == 0 {
             break;
         }
-        let chunk_data = &buf[..n];
+        let chunk_data = &buf[..total_read];
         let chunk_hash = compute_chunk_hash(chunk_data);
 
         let mut retries = 0u32;
@@ -329,7 +384,7 @@ async fn send_file_chunked(
                 &TransferMessage::Chunk {
                     index: chunk_idx as u64,
                     offset: chunk_offset,
-                    size: n as u32,
+                    size: total_read as u32,
                     hash: chunk_hash.clone(),
                 },
             )
@@ -337,7 +392,7 @@ async fn send_file_chunked(
             writer.write_all(chunk_data).await?;
             writer.flush().await?;
 
-            let ack = read_frame(reader).await?;
+            let ack = read_frame_timeout(reader, TRANSFER_TIMEOUT).await?;
             match ack {
                 TransferMessage::ChunkAck {
                     index, ok, hash_ok,
@@ -374,8 +429,8 @@ async fn send_file_chunked(
             }
         }
 
-        processed += n as u64;
-        bytes_sent += n as u64;
+        processed += total_read as u64;
+        bytes_sent += total_read as u64;
 
         if last_progress.elapsed() >= PROGRESS_INTERVAL || processed >= meta.size {
             last_progress = std::time::Instant::now();
@@ -390,7 +445,7 @@ async fn send_file_chunked(
         }
     }
 
-    let done = read_frame(reader).await?;
+    let done = read_frame_timeout(reader, TRANSFER_TIMEOUT).await?;
     match done {
         TransferMessage::Done { success, hash_ok, msg } => {
             if success && hash_ok {
@@ -449,7 +504,7 @@ async fn send_file_stream(
 
     let bytes_sent = processed - resume_offset;
 
-    let done = read_frame(reader).await?;
+    let done = read_frame_timeout(reader, TRANSFER_TIMEOUT).await?;
     match done {
         TransferMessage::Done { success, hash_ok, msg } => {
             if success && hash_ok {

@@ -19,3 +19,9 @@ git-fetch-with-cli = true
 [target.x86_64-pc-windows-gnu]
 linker = "x86_64-w64-mingw32-gcc"
 ar = "x86_64-w64-mingw32-ar"
+
+# macOS Homebrew pkg-config 路径（libvpx / opus 等系统库的 .pc 文件位置）
+# force = false：若用户已手动 export PKG_CONFIG_PATH 则优先使用用户的值
+# 同时包含 Apple Silicon (/opt/homebrew) 和 Intel (/usr/local) 路径，不存在的会被 pkg-config 忽略
+[env]
+PKG_CONFIG_PATH = { value = "/opt/homebrew/lib/pkgconfig:/usr/local/lib/pkgconfig", force = false }

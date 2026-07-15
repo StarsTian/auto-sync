@@ -19,6 +19,7 @@ use crate::volume_monitor::{list_volumes, VolumeInfo, VolumeWatcher};
 mod config_page;
 mod logs_page;
 mod overview_page;
+mod screen_share_page;
 mod share_page;
 mod space_cleaner_page;
 mod sync_page;
@@ -36,6 +37,7 @@ enum Tab {
     SpaceCleaner,
     Transfer,
     Share,
+    ScreenShare,
 }
 
 /// 空间清理扫描类型
@@ -378,6 +380,52 @@ pub struct AutosyncApp {
     share_message: String,
     /// 启动结果接收端
     share_start_rx: Option<crossbeam_channel::Receiver<std::result::Result<(u16, crate::share::ShareStopTx), String>>>,
+
+    // ===== 屏幕投屏模块状态 =====
+    /// 当前投屏模式（Idle / Sender / Receiver）
+    screen_mode: crate::screen_share::ScreenShareMode,
+    /// 投屏事件接收端（后台线程 → 主线程）
+    screen_event_rx: Option<crossbeam_channel::Receiver<crate::screen_share::ScreenShareEvent>>,
+    /// 投屏句柄（drop 即停止后台线程）
+    screen_handle: Option<crate::screen_share::ScreenShareHandle>,
+    /// mDNS 发现句柄（发送方注册 / 接收方浏览）
+    screen_discovery: Option<crate::screen_share::ScreenDiscoveryHandle>,
+    /// 发现的投屏发送方列表（接收方模式）
+    screen_senders: Vec<crate::screen_share::ScreenSenderDevice>,
+    /// 设备列表更新接收端（发现线程 → 主线程）
+    screen_device_rx: Option<crossbeam_channel::Receiver<Vec<crate::screen_share::ScreenSenderDevice>>>,
+    /// 选中的发送方索引（接收方模式）
+    screen_selected_sender: Option<usize>,
+    /// 发送方控制句柄（用于广播聊天消息）
+    screen_sender_control: Option<crate::screen_share::sender::SenderControl>,
+    /// 接收方共享状态（用于读取视频帧和发送聊天）
+    screen_receiver_state: Option<crate::screen_share::receiver::ReceiverState>,
+    /// 已连接的观众列表（发送方模式）
+    screen_viewers: Vec<crate::screen_share::ViewerInfo>,
+    /// 聊天消息历史
+    screen_chat_messages: Vec<crate::screen_share::ChatMessage>,
+    /// 聊天输入框内容
+    screen_chat_input: String,
+    /// 投屏统计
+    screen_stats: crate::screen_share::ScreenStats,
+    /// 投屏错误消息（最近一条，显示后清空）
+    screen_error: Option<String>,
+    /// macOS 屏幕录制权限缺失标志
+    screen_permission_denied: bool,
+    /// 发送方配置：目标帧率
+    screen_fps: u32,
+    /// 发送方配置：VP8 目标码率 (bps)
+    screen_bitrate: u32,
+    /// 发送方配置：显示器索引
+    screen_display_idx: usize,
+    /// 可用显示器列表
+    screen_displays: Vec<(usize, String)>,
+    /// 视频纹理句柄（egui 渲染用，接收方模式）
+    screen_texture: Option<egui::TextureHandle>,
+    /// 发送方信令端口（用于显示）
+    screen_signal_port: u16,
+    /// 已连接的发送方设备名（接收方模式）
+    screen_connected_sender: Option<String>,
 }
 
 /// 接收服务后台启动成功后回传的资源
@@ -669,6 +717,28 @@ impl AutosyncApp {
             share_last_token: None,
             share_message: String::new(),
             share_start_rx: None,
+            screen_mode: crate::screen_share::ScreenShareMode::Idle,
+            screen_event_rx: None,
+            screen_handle: None,
+            screen_discovery: None,
+            screen_senders: Vec::new(),
+            screen_device_rx: None,
+            screen_selected_sender: None,
+            screen_sender_control: None,
+            screen_receiver_state: None,
+            screen_viewers: Vec::new(),
+            screen_chat_messages: Vec::new(),
+            screen_chat_input: String::new(),
+            screen_stats: crate::screen_share::ScreenStats::default(),
+            screen_error: None,
+            screen_permission_denied: false,
+            screen_fps: 30,
+            screen_bitrate: 4_000_000,
+            screen_display_idx: 0,
+            screen_displays: crate::screen_share::capture::list_displays(),
+            screen_texture: None,
+            screen_signal_port: 0,
+            screen_connected_sender: None,
         }
     }
 
@@ -2122,6 +2192,307 @@ impl AutosyncApp {
             }
         }
     }
+
+    /// 拉取屏幕投屏事件（后台线程 → 主线程）
+    ///
+    /// 处理所有未决事件：
+    /// - SendersUpdated：更新发现的发送方列表
+    /// - ViewerConnected / ViewerDisconnected：更新观众列表
+    /// - ConnectedToSender / Disconnected：更新连接状态
+    /// - FrameReady：标记有新帧可拉取（实际拉取在渲染时进行）
+    /// - ChatReceived：追加聊天消息（上限 MAX_CHAT_MESSAGES）
+    /// - Stats：更新统计信息
+    /// - Error：记录错误消息
+    /// - PermissionDenied：标记权限缺失
+    fn poll_screen_share_events(&mut self) {
+        // 拉取设备列表更新（mDNS 发现线程）
+        if let Some(rx) = &self.screen_device_rx {
+            while let Ok(devices) = rx.try_recv() {
+                self.screen_senders = devices;
+            }
+        }
+
+        // 拉取投屏事件
+        let events: Vec<crate::screen_share::ScreenShareEvent> = match &self.screen_event_rx {
+            Some(rx) => {
+                let mut v = Vec::new();
+                while let Ok(ev) = rx.try_recv() {
+                    v.push(ev);
+                }
+                v
+            }
+            None => return,
+        };
+
+        for ev in events {
+            use crate::screen_share::ScreenShareEvent;
+            match ev {
+                ScreenShareEvent::SendersUpdated(list) => {
+                    self.screen_senders = list;
+                }
+                ScreenShareEvent::ViewerConnected {
+                    peer_id,
+                    device_name,
+                } => {
+                    // 防御性上限：虽然发送方已限制 MAX_VIEWERS，
+                    // 但重复事件或回调异常可能导致列表膨胀
+                    if self.screen_viewers.len()
+                        < crate::screen_share::MAX_VIEWERS
+                    {
+                        self.screen_viewers.push(crate::screen_share::ViewerInfo {
+                            peer_id,
+                            device_name,
+                        });
+                    }
+                }
+                ScreenShareEvent::ViewerDisconnected { peer_id } => {
+                    self.screen_viewers.retain(|v| v.peer_id != peer_id);
+                }
+                ScreenShareEvent::ConnectedToSender { device_name } => {
+                    self.screen_connected_sender = Some(device_name);
+                }
+                ScreenShareEvent::Disconnected => {
+                    self.screen_connected_sender = None;
+                    // 接收方断开后停止投屏
+                    self.stop_screen_share();
+                }
+                ScreenShareEvent::FrameReady { .. } => {
+                    // 帧拉取在渲染时进行（screen_share_page::render）
+                }
+                ScreenShareEvent::ChatReceived(msg) => {
+                    self.screen_chat_messages.push(msg);
+                    if self.screen_chat_messages.len()
+                        > crate::screen_share::MAX_CHAT_MESSAGES
+                    {
+                        let excess =
+                            self.screen_chat_messages.len() - crate::screen_share::MAX_CHAT_MESSAGES;
+                        self.screen_chat_messages.drain(0..excess);
+                    }
+                }
+                ScreenShareEvent::Stats {
+                    fps,
+                    bitrate_kbps,
+                    viewers,
+                } => {
+                    self.screen_stats = crate::screen_share::ScreenStats {
+                        fps,
+                        bitrate_kbps,
+                        viewers,
+                    };
+                }
+                ScreenShareEvent::Error(msg) => {
+                    logger::push_log("ERROR", &format!("投屏错误: {msg}"));
+                    self.screen_error = Some(msg);
+                    // 统一清理所有投屏状态：句柄、mDNS、runtime、UI 状态等
+                    // 避免接收方错误退出后 runtime_handle 失效导致 send_chat panic
+                    self.stop_screen_share();
+                }
+                ScreenShareEvent::PermissionDenied => {
+                    self.screen_permission_denied = true;
+                    logger::push_log(
+                        "WARN",
+                        "macOS 屏幕录制权限缺失，请在系统设置中授权",
+                    );
+                }
+            }
+        }
+    }
+
+    /// 停止屏幕投屏：清理后台线程与相关状态
+    fn stop_screen_share(&mut self) {
+        if self.screen_handle.is_some() {
+            logger::push_log("INFO", "停止屏幕投屏");
+        }
+        // drop 句柄会触发 oneshot 停止信号 + join
+        self.screen_handle.take();
+        self.screen_sender_control.take();
+        self.screen_receiver_state.take();
+        self.screen_discovery.take();
+        self.screen_event_rx = None;
+        self.screen_device_rx = None;
+        self.screen_mode = crate::screen_share::ScreenShareMode::Idle;
+        self.screen_viewers.clear();
+        self.screen_connected_sender = None;
+        self.screen_signal_port = 0;
+        self.screen_stats = crate::screen_share::ScreenStats::default();
+        self.screen_texture = None;
+        // 保留聊天历史以便用户回顾
+    }
+
+    /// 启动投屏发送方
+    ///
+    /// 创建事件通道与取消标志，调用 sender::start_sender 启动后台线程，
+    /// 然后通过 discovery::register_sender 在 mDNS 上广播服务。
+    fn start_screen_sender(&mut self) {
+        let device_name = self.transfer_device_name.clone();
+        let fps = self.screen_fps;
+        let bitrate = self.screen_bitrate;
+        let display_idx = self.screen_display_idx;
+
+        // 事件通道：后台线程 → 主线程
+        let (event_tx, event_rx) = crossbeam_channel::bounded::<crate::screen_share::ScreenShareEvent>(256);
+        // 设备列表通道：mDNS 发现线程 → 主线程（发送方也注册，便于感知其他发送方）
+        let (dev_tx, dev_rx) = crossbeam_channel::bounded::<Vec<crate::screen_share::ScreenSenderDevice>>(16);
+
+        let cancel = SyncCancel::new();
+
+        // 启动发送方后台线程
+        match crate::screen_share::sender::start_sender(
+            device_name.clone(),
+            fps,
+            bitrate,
+            display_idx,
+            cancel,
+            event_tx,
+        ) {
+            Ok((port, handle, control)) => {
+                self.screen_signal_port = port;
+
+                // 注册 mDNS 服务（让接收方能发现本机）
+                match crate::screen_share::discovery::register_sender(&device_name, port, dev_tx) {
+                    Ok(discovery) => {
+                        self.screen_discovery = Some(discovery);
+                    }
+                    Err(e) => {
+                        logger::push_log("WARN", &format!("mDNS 注册失败（投屏仍可工作但无法自动发现）: {e}"));
+                    }
+                }
+
+                self.screen_handle = Some(handle);
+                self.screen_sender_control = Some(control);
+                self.screen_event_rx = Some(event_rx);
+                self.screen_device_rx = Some(dev_rx);
+                self.screen_mode = crate::screen_share::ScreenShareMode::Sender;
+                self.screen_viewers.clear();
+                self.screen_error = None;
+                self.screen_permission_denied = false;
+                logger::push_log("INFO", &format!("投屏发送方已启动，信令端口 {port}"));
+            }
+            Err(e) => {
+                self.screen_error = Some(format!("启动投屏失败: {e}"));
+                logger::push_log("ERROR", &format!("启动投屏发送方失败: {e}"));
+            }
+        }
+    }
+
+    /// 启动 mDNS 浏览（接收方模式，用于发现投屏发送方）
+    fn start_screen_browse(&mut self) {
+        let (dev_tx, dev_rx) = crossbeam_channel::bounded::<Vec<crate::screen_share::ScreenSenderDevice>>(16);
+        match crate::screen_share::discovery::browse_senders(dev_tx) {
+            Ok(discovery) => {
+                self.screen_discovery = Some(discovery);
+                self.screen_device_rx = Some(dev_rx);
+                self.screen_senders.clear();
+                self.screen_selected_sender = None;
+                logger::push_log("INFO", "开始浏览投屏发送方");
+            }
+            Err(e) => {
+                self.screen_error = Some(format!("启动 mDNS 浏览失败: {e}"));
+                logger::push_log("ERROR", &format!("启动 mDNS 浏览失败: {e}"));
+            }
+        }
+    }
+
+    /// 启动投屏接收方：连接到选中的发送方
+    fn start_screen_receiver(&mut self) {
+        let sender_device = match self
+            .screen_senders
+            .get(self.screen_selected_sender.unwrap_or(usize::MAX))
+        {
+            Some(d) => d.clone(),
+            None => {
+                self.screen_error = Some("请先选择一个投屏发送方".to_string());
+                return;
+            }
+        };
+
+        let local_device_name = self.transfer_device_name.clone();
+        let (event_tx, event_rx) = crossbeam_channel::bounded::<crate::screen_share::ScreenShareEvent>(256);
+        let cancel = SyncCancel::new();
+
+        match crate::screen_share::receiver::start_receiver(
+            sender_device,
+            local_device_name,
+            cancel,
+            event_tx,
+        ) {
+            Ok((handle, state)) => {
+                self.screen_handle = Some(handle);
+                self.screen_receiver_state = Some(state);
+                self.screen_event_rx = Some(event_rx);
+                self.screen_mode = crate::screen_share::ScreenShareMode::Receiver;
+                self.screen_error = None;
+                self.screen_permission_denied = false;
+                logger::push_log("INFO", "投屏接收方已启动");
+            }
+            Err(e) => {
+                self.screen_error = Some(format!("连接投屏发送方失败: {e}"));
+                logger::push_log("ERROR", &format!("启动投屏接收方失败: {e}"));
+            }
+        }
+    }
+
+    /// 发送聊天消息（发送方/接收方共用）
+    ///
+    /// 根据当前模式调用对应的发送 API。消息同时追加到本地聊天历史。
+    fn send_screen_chat(&mut self) {
+        let text = self.screen_chat_input.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let from = self.transfer_device_name.clone();
+        let msg = crate::screen_share::ChatMessage::new(text, from);
+
+        let sent_ok = match self.screen_mode {
+            crate::screen_share::ScreenShareMode::Sender => {
+                if let Some(ctrl) = &self.screen_sender_control {
+                    match crate::screen_share::sender::send_chat(ctrl, msg) {
+                        Ok(()) => true, // 成功：等 ChatReceived 回传，不本地 push
+                        Err(e) => {
+                            logger::push_log("WARN", &format!("发送聊天消息失败: {e}"));
+                            false
+                        }
+                    }
+                } else {
+                    // 防御性检查：发送方控制句柄不存在（可能已断开）
+                    logger::push_log("WARN", "发送方未连接，无法发送聊天消息");
+                    false
+                }
+            }
+            crate::screen_share::ScreenShareMode::Receiver => {
+                if let Some(state) = &self.screen_receiver_state {
+                    match crate::screen_share::receiver::send_chat(state, &msg) {
+                        Ok(()) => {
+                            // 接收方无回传机制，本地 push
+                            self.screen_chat_messages.push(msg);
+                            if self.screen_chat_messages.len()
+                                > crate::screen_share::MAX_CHAT_MESSAGES
+                            {
+                                let excess = self.screen_chat_messages.len()
+                                    - crate::screen_share::MAX_CHAT_MESSAGES;
+                                self.screen_chat_messages.drain(0..excess);
+                            }
+                            true
+                        }
+                        Err(e) => {
+                            logger::push_log("WARN", &format!("发送聊天消息失败: {e}"));
+                            false
+                        }
+                    }
+                } else {
+                    // 防御性检查：接收方状态不存在，避免 runtime_handle 失效导致 spawn panic
+                    logger::push_log("WARN", "接收方未连接，无法发送聊天消息");
+                    false
+                }
+            }
+            crate::screen_share::ScreenShareMode::Idle => true,
+        };
+
+        // 仅发送成功时清空输入框，失败时保留输入内容供用户重试
+        if sent_ok {
+            self.screen_chat_input.clear();
+        }
+    }
 }
 
 /// 递归统计目录下文件数和总大小
@@ -2169,9 +2540,10 @@ impl eframe::App for AutosyncApp {
         self.poll_transfer_progress();
         self.poll_update_check();
         self.poll_share_progress();
+        self.poll_screen_share_events();
         self.check_scheduled_sync();
 
-        // 键盘快捷键：Ctrl+1~7 切换页面
+        // 键盘快捷键：Ctrl+1~8 切换页面
         let shortcuts = [
             (egui::Key::Num1, Tab::Overview),
             (egui::Key::Num2, Tab::Config),
@@ -2180,6 +2552,7 @@ impl eframe::App for AutosyncApp {
             (egui::Key::Num5, Tab::Share),
             (egui::Key::Num6, Tab::SpaceCleaner),
             (egui::Key::Num7, Tab::Logs),
+            (egui::Key::Num8, Tab::ScreenShare),
         ];
         for (key, tab) in shortcuts {
             if ctx.input(|i| i.key_pressed(key)) && ctx.input(|i| i.modifiers.ctrl) {
@@ -2240,6 +2613,7 @@ impl eframe::App for AutosyncApp {
                     (Tab::Sync, "⇄", "手动同步", if self.sync_running { Some(theme::PRIMARY) } else { None }),
                     (Tab::Transfer, "⇆", "网络传输", if self.transfer_sending || self.transfer_server_running { Some(theme::SUCCESS) } else { None }),
                     (Tab::Share, "◈", "链接分享", if self.share_server_running { Some(theme::SUCCESS) } else { None }),
+                    (Tab::ScreenShare, "⤓", "屏幕投屏", if self.screen_mode != crate::screen_share::ScreenShareMode::Idle { Some(theme::PRIMARY) } else { None }),
                     (Tab::SpaceCleaner, "◷", "空间清理", if self.space_scan_running || self.space_move_running { Some(theme::WARN) } else { None }),
                     (Tab::Logs, "≡", "日志", if !self.log_buffer.is_empty() { Some(theme::ACCENT) } else { None }),
                 ];
@@ -2283,6 +2657,13 @@ impl eframe::App for AutosyncApp {
                         ui_helpers::status_pill(ui, "接收服务", theme::SUCCESS);
                         ui.add_space(theme::SP_XS);
                     }
+                    if self.screen_mode == crate::screen_share::ScreenShareMode::Sender {
+                        ui_helpers::status_pill(ui, "投屏中", theme::PRIMARY);
+                        ui.add_space(theme::SP_XS);
+                    } else if self.screen_mode == crate::screen_share::ScreenShareMode::Receiver {
+                        ui_helpers::status_pill(ui, "接收投屏", theme::ACCENT);
+                        ui.add_space(theme::SP_XS);
+                    }
                     ui.separator();
                     ui.colored_label(
                         theme::TEXT_MUTED,
@@ -2311,6 +2692,7 @@ impl eframe::App for AutosyncApp {
                         Tab::SpaceCleaner => space_cleaner_page::render(ui, self),
                         Tab::Transfer => transfer_page::render(ui, self),
                         Tab::Share => share_page::render(ui, self),
+                        Tab::ScreenShare => screen_share_page::render(ui, self),
                     });
             });
 
@@ -2323,6 +2705,7 @@ impl eframe::App for AutosyncApp {
             || self.watching
             || self.space_scan_running
             || self.space_move_running
+            || self.screen_mode != crate::screen_share::ScreenShareMode::Idle
         {
             Duration::from_millis(100)
         } else {

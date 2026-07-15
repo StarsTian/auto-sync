@@ -1,0 +1,7 @@
+target/
+dist/
+.git/
+.trae/
+*.dmg
+*.zip
+*.tar.gz

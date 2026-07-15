@@ -11,12 +11,12 @@ pub enum TransferError {
     Io(#[from] std::io::Error),
     #[error("协议错误: {0}")]
     Protocol(String),
+    #[error("操作超时")]
+    Timeout,
     #[error("哈希校验失败: 期望 {expected}, 实际 {actual}")]
     HashMismatch { expected: String, actual: String },
     #[error("磁盘空间不足: 需要 {required}, 可用 {available}")]
     InsufficientSpace { required: u64, available: u64 },
-    #[error("连接被拒绝")]
-    ConnectionRefused,
     #[error("对方拒绝接收: {0}")]
     Rejected(String),
     #[error("序列化错误: {0}")]

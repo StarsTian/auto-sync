@@ -6,6 +6,7 @@ mod app;
 mod cli;
 mod config;
 mod logger;
+mod screen_share;
 mod share;
 mod space_scanner;
 mod sync_db;

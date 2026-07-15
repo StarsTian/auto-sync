@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 
 use super::error::{Result, TransferError};
 use super::protocol::{
-    compute_chunk_hash, compute_file_hash, compute_range_hash, read_frame, write_frame, FileMeta,
+    compute_chunk_hash, compute_file_hash, read_frame_timeout, write_frame, FileMeta,
     TransferDirection, TransferMessage, TransferStats, CHUNK_SIZE,
 };
 use super::TransferProgress;
@@ -26,6 +26,12 @@ use crate::sync_engine::SyncCancel;
 
 const RECV_BUF_SIZE: usize = 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+/// 握手阶段读超时（秒）
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 传输阶段读超时（秒）：等待下一个信令（FileMeta/Bye/ChunkAck/Done）
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+/// 数据读取超时（秒）：单次 read_exact 最长等待，防止慢速发送方 DoS
+const READ_DATA_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 断点续传元数据文件后缀
 const RESUME_META_SUFFIX: &str = ".autosync_resume";
@@ -38,6 +44,17 @@ pub fn compute_resume_offset_pub(save_dir: &std::path::Path, meta: &FileMeta) ->
 /// 保存断点续传元数据（公开接口，供 iroh 模块复用）
 pub fn save_resume_meta_pub(tmp_path: &std::path::Path, meta: &FileMeta, completed_chunks: &[u64]) {
     save_resume_meta(tmp_path, meta, completed_chunks);
+}
+
+/// 加载断点续传已完成块列表（公开接口，供 iroh 模块复用）
+pub fn load_completed_chunks_pub(tmp_path: &std::path::Path) -> Vec<u64> {
+    let meta_path = tmp_path.with_extension(RESUME_META_SUFFIX.trim_start_matches('.'));
+    if let Ok(content) = std::fs::read_to_string(&meta_path) {
+        if let Ok(rm) = serde_json::from_str::<ResumeMeta>(&content) {
+            return rm.completed_chunks;
+        }
+    }
+    Vec::new()
 }
 
 /// 文件名冲突解决（公开接口，供 iroh 模块复用）
@@ -117,23 +134,41 @@ pub fn start_server(
                     return;
                 }
 
+                let max_conn = Arc::new(Semaphore::new(16));
+
                 loop {
-                    if cancel.is_cancelled() {
-                        break;
-                    }
                     tokio::select! {
                         biased;
                         _ = &mut stop_rx => break,
+                        // G9: 将 cancel 检查整合进 select，周期性检查取消信号
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                        }
                         accept = listener.accept() => {
                             let (stream, peer) = match accept {
                                 Ok((s, p)) => (s, p),
                                 Err(_) => continue,
                             };
+                            // 限制并发连接数，防止 DoS 耗尽文件描述符
+                            let permit = match max_conn.clone().try_acquire_owned() {
+                                Ok(p) => p,
+                                Err(_) => {
+                                    crate::logger::push_log("WARN", "并发连接数已达上限(16)，拒绝新连接");
+                                    continue;
+                                }
+                            };
                             let _ = stream.set_nodelay(true);
                             #[cfg(unix)]
                             {
                                 use std::os::unix::io::AsRawFd;
-                                use libc::{setsockopt, IPPROTO_TCP, SOL_SOCKET, SO_KEEPALIVE, TCP_KEEPALIVE};
+                                use libc::{setsockopt, IPPROTO_TCP, SOL_SOCKET, SO_KEEPALIVE};
+                                // macOS 使用 TCP_KEEPALIVE，Linux/其他 unix 使用 TCP_KEEPIDLE（语义相同）
+                                #[cfg(target_os = "macos")]
+                                use libc::TCP_KEEPALIVE;
+                                #[cfg(not(target_os = "macos"))]
+                                use libc::TCP_KEEPIDLE as TCP_KEEPALIVE;
                                 let fd = stream.as_raw_fd();
                                 let on: libc::c_int = 1;
                                 unsafe {
@@ -147,6 +182,7 @@ pub fn start_server(
                             let result_tx = result_tx.clone();
                             let cancel = cancel.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 if let Err(e) = handle_connection(
                                     stream, peer.to_string(), save_dir, progress_tx, result_tx, cancel,
                                 ).await {
@@ -184,7 +220,7 @@ async fn handle_connection(
 ) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
 
-    let hello = read_frame(&mut reader).await?;
+    let hello = read_frame_timeout(&mut reader, HANDSHAKE_TIMEOUT).await?;
     let (peer_device, peer_version) = match hello {
         TransferMessage::Hello {
             device_name,
@@ -192,6 +228,7 @@ async fn handle_connection(
         } => (device_name, protocol_version),
         _ => return Err(TransferError::Protocol("期望 Hello 信令".to_string())),
     };
+    // 安全提示：无连接认证（任意客户端可连接）；协议版本严格相等校验，无向后兼容。
     if peer_version != super::discovery::PROTOCOL_VERSION {
         let msg = format!(
             "协议版本不兼容: 本机 {}, 对端 {}",
@@ -204,6 +241,7 @@ async fn handle_connection(
                 accept: false,
                 save_dir: String::new(),
                 device_name: String::new(),
+                protocol_version: super::discovery::PROTOCOL_VERSION,
             },
         )
         .await;
@@ -213,8 +251,9 @@ async fn handle_connection(
         &mut writer,
         &TransferMessage::Ready {
             accept: true,
-            save_dir: save_dir.display().to_string(),
+            save_dir: String::new(),
             device_name: "self".to_string(),
+            protocol_version: super::discovery::PROTOCOL_VERSION,
         },
     )
     .await?;
@@ -230,9 +269,10 @@ async fn handle_connection(
             stats.cancelled = true;
             break;
         }
-        let msg = match read_frame(&mut reader).await {
+        let msg = match read_frame_timeout(&mut reader, TRANSFER_TIMEOUT).await {
             Ok(m) => m,
             Err(TransferError::Io(_)) => break,
+            Err(TransferError::Timeout) => break,
             Err(e) => {
                 crate::logger::push_log("ERROR", &format!("接收信令失败: {e}"));
                 break;
@@ -324,8 +364,14 @@ struct ResumeMeta {
 
 /// 计算断点续传偏移量：检查本地临时文件和元数据，返回 Accept 中的 offset
 fn compute_resume_offset(save_dir: &std::path::Path, meta: &FileMeta) -> u64 {
+    // 净化文件名，防止路径穿越（与 receive_file_chunked 保持一致）
+    let safe_name = std::path::Path::new(&meta.name)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "received".to_string());
+
     if meta.chunk_count == 0 {
-        let dest = resolve_conflict(save_dir, &meta.name);
+        let dest = resolve_conflict(save_dir, &safe_name);
         let tmp_path = dest.with_extension("part");
         if tmp_path.exists() {
             if let Ok(file_size) = std::fs::metadata(&tmp_path).map(|m| m.len()) {
@@ -337,7 +383,7 @@ fn compute_resume_offset(save_dir: &std::path::Path, meta: &FileMeta) -> u64 {
         return 0;
     }
 
-    let dest = resolve_conflict(save_dir, &meta.name);
+    let dest = resolve_conflict(save_dir, &safe_name);
     let tmp_path = dest.with_extension("part");
     let meta_path = tmp_path.with_extension(RESUME_META_SUFFIX.trim_start_matches('.'));
 
@@ -363,26 +409,41 @@ fn compute_resume_offset(save_dir: &std::path::Path, meta: &FileMeta) -> u64 {
         Err(_) => return 0,
     };
 
+    // H6: 同步 G8 过滤逻辑——过滤越界索引、排序、去重
+    // 防止 completed_chunks 乱序/重复导致连续性检查提前中断，返回偏小的 offset
+    let mut completed_chunks = resume_meta.completed_chunks;
+    completed_chunks.retain(|&i| i < meta.chunk_count);
+    completed_chunks.sort_unstable();
+    completed_chunks.dedup();
+
+    // 仅基于已完成块索引和文件大小计算续传偏移。
+    // 注意：此处不校验已接收块的完整性（ResumeMeta 未保存每块哈希），
+    // 依赖最终整文件哈希校验兜底。
+    // 要求 completed_chunks 从 0 开始连续，遇到间隙时停止，防止跳块导致数据空洞。
     let mut verified_offset: u64 = 0;
-    for &chunk_idx in &resume_meta.completed_chunks {
+    let mut expected_idx: u64 = 0;
+    for &chunk_idx in &completed_chunks {
+        if chunk_idx != expected_idx {
+            break; // 遇到间隙，停止
+        }
         let chunk_start = chunk_idx * CHUNK_SIZE;
-        let chunk_len = (meta.size - chunk_start).min(CHUNK_SIZE);
+        // G7: 使用 saturating_sub 防止 chunk_start >= meta.size 时整型下溢
+        let chunk_len = meta.size.saturating_sub(chunk_start).min(CHUNK_SIZE);
         let chunk_end = chunk_start + chunk_len;
         if chunk_end > file_size {
             break;
         }
-        match compute_range_hash(&tmp_path, chunk_start, chunk_len) {
-            Ok(_) => verified_offset = chunk_end,
-            Err(_) => break,
-        }
+        verified_offset = chunk_end;
+        expected_idx += 1;
     }
 
     verified_offset
 }
 
-/// 保存断点续传元数据
+/// 保存断点续传元数据（原子写入：先写 .tmp 再 rename，防止崩溃时损坏）
 fn save_resume_meta(tmp_path: &std::path::Path, meta: &FileMeta, completed_chunks: &[u64]) {
     let meta_path = tmp_path.with_extension(RESUME_META_SUFFIX.trim_start_matches('.'));
+    let tmp_meta = meta_path.with_extension("autosync_resume.tmp");
     let resume_meta = ResumeMeta {
         name: meta.name.clone(),
         total_size: meta.size,
@@ -391,14 +452,19 @@ fn save_resume_meta(tmp_path: &std::path::Path, meta: &FileMeta, completed_chunk
         chunk_count: meta.chunk_count,
     };
     if let Ok(json) = serde_json::to_string(&resume_meta) {
-        let _ = std::fs::write(&meta_path, json);
+        if std::fs::write(&tmp_meta, &json).is_ok() {
+            let _ = std::fs::rename(&tmp_meta, &meta_path);
+        }
     }
 }
 
 /// 清除断点续传临时文件
 pub fn cleanup_resume_meta(tmp_path: &std::path::Path) {
     let meta_path = tmp_path.with_extension(RESUME_META_SUFFIX.trim_start_matches('.'));
-    let _ = std::fs::remove_file(meta_path);
+    let _ = std::fs::remove_file(&meta_path);
+    // H7: 同时清理 save_resume_meta 原子写入时可能残留的 .tmp 文件
+    let tmp_meta = meta_path.with_extension("autosync_resume.tmp");
+    let _ = std::fs::remove_file(tmp_meta);
 }
 
 /// 分块模式接收文件
@@ -416,6 +482,17 @@ async fn receive_file_chunked(
         .unwrap_or_else(|| "received".to_string());
     let dest = resolve_conflict(save_dir, &safe_name);
     let tmp_path = dest.with_extension("part");
+
+    // H5: 校验 chunk_count 与 size 的一致性，防止恶意 chunk_count 导致 index*CHUNK_SIZE 溢出
+    if meta.chunk_count != 0 {
+        let max_chunks = meta.size / CHUNK_SIZE + (if meta.size % CHUNK_SIZE != 0 { 1 } else { 0 });
+        if meta.chunk_count > max_chunks {
+            return Err(TransferError::Protocol(format!(
+                "chunk_count {} 与 size {} 不匹配（最大应为 {}）",
+                meta.chunk_count, meta.size, max_chunks
+            )));
+        }
+    }
 
     if let Ok(avail) = available_space(save_dir) {
         if avail < meta.size {
@@ -452,7 +529,11 @@ async fn receive_file_chunked(
     let mut completed_chunks: Vec<u64> = if resume_offset > 0 {
         let meta_path = tmp_path.with_extension(RESUME_META_SUFFIX.trim_start_matches('.'));
         if let Ok(content) = std::fs::read_to_string(&meta_path) {
-            if let Ok(rm) = serde_json::from_str::<ResumeMeta>(&content) {
+            if let Ok(mut rm) = serde_json::from_str::<ResumeMeta>(&content) {
+                // G8: 过滤越界索引并去重，防止循环提前结束
+                rm.completed_chunks.retain(|&i| i < meta.chunk_count);
+                rm.completed_chunks.sort_unstable();
+                rm.completed_chunks.dedup();
                 rm.completed_chunks
             } else {
                 Vec::new()
@@ -477,21 +558,36 @@ async fn receive_file_chunked(
     };
     let mut writer_file = file;
 
-    let mut processed: u64 = resume_offset;
+    // H8: 从 completed_chunks 反推 processed，反映实际已完成字节数（含非连续块）
+    // 配合循环内的 contains() 去重，重发的已完成块不会导致 processed 重复计数
+    let mut processed: u64 = 0;
+    for &idx in &completed_chunks {
+        let chunk_start = idx.saturating_mul(CHUNK_SIZE);
+        let chunk_len = meta.size.saturating_sub(chunk_start).min(CHUNK_SIZE);
+        processed = processed.checked_add(chunk_len).unwrap_or(meta.size);
+    }
     let mut last_progress = Instant::now();
 
+    // H1: 若所有分块已完成（崩溃恢复场景），跳过接收循环直接进入哈希校验
+    if (completed_chunks.len() as u64) < meta.chunk_count {
     loop {
         if cancel.is_cancelled() {
             save_resume_meta(&tmp_path, meta, &completed_chunks);
             return Err(TransferError::Protocol("接收已取消（可续传）".to_string()));
         }
 
-        let msg = match read_frame(reader).await {
+        let msg = match read_frame_timeout(reader, TRANSFER_TIMEOUT).await {
             Ok(m) => m,
             Err(TransferError::Io(_)) => {
                 save_resume_meta(&tmp_path, meta, &completed_chunks);
                 return Err(TransferError::Protocol(
                     "连接断开（已保存进度，可续传）".to_string(),
+                ));
+            }
+            Err(TransferError::Timeout) => {
+                save_resume_meta(&tmp_path, meta, &completed_chunks);
+                return Err(TransferError::Protocol(
+                    "读取帧超时（已保存进度，可续传）".to_string(),
                 ));
             }
             Err(e) => {
@@ -516,7 +612,29 @@ async fn receive_file_chunked(
                 }
                 if index < start_chunk {
                     let mut discard_buf = vec![0u8; size as usize];
-                    let _ = reader.read_exact(&mut discard_buf).await;
+                    // H3: discard read_exact 增加超时；G17: 错误时保存续传进度
+                    match tokio::time::timeout(
+                        READ_DATA_TIMEOUT,
+                        reader.read_exact(&mut discard_buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            save_resume_meta(&tmp_path, meta, &completed_chunks);
+                            return Err(TransferError::Protocol(format!(
+                                "跳过已接收分块 {} 时读取失败: {e}",
+                                index
+                            )));
+                        }
+                        Err(_) => {
+                            save_resume_meta(&tmp_path, meta, &completed_chunks);
+                            return Err(TransferError::Protocol(format!(
+                                "跳过已接收分块 {} 时读取超时",
+                                index
+                            )));
+                        }
+                    }
                     let _ = write_frame(
                         writer,
                         &TransferMessage::ChunkAck {
@@ -530,38 +648,72 @@ async fn receive_file_chunked(
                 }
 
                 let mut chunk_data = vec![0u8; size as usize];
-                if let Err(e) = reader.read_exact(&mut chunk_data[..]).await {
-                    save_resume_meta(&tmp_path, meta, &completed_chunks);
-                    return Err(TransferError::Protocol(format!(
-                        "读取分块 {} 数据失败（已保存进度，可续传）: {e}",
-                        index
-                    )));
+                // G3: 分块数据读取增加超时
+                match tokio::time::timeout(
+                    READ_DATA_TIMEOUT,
+                    reader.read_exact(&mut chunk_data[..]),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        save_resume_meta(&tmp_path, meta, &completed_chunks);
+                        return Err(TransferError::Protocol(format!(
+                            "读取分块 {} 数据失败（已保存进度，可续传）: {e}",
+                            index
+                        )));
+                    }
+                    Err(_) => {
+                        save_resume_meta(&tmp_path, meta, &completed_chunks);
+                        return Err(TransferError::Protocol(format!(
+                            "读取分块 {} 数据超时（已保存进度，可续传）",
+                            index
+                        )));
+                    }
                 }
 
                 let actual_hash = compute_chunk_hash(&chunk_data);
                 let hash_ok = actual_hash == expected_hash;
 
                 if hash_ok {
-                    writer_file
-                        .seek(std::io::SeekFrom::Start(offset))
-                        .await?;
-                    writer_file.write_all(&chunk_data).await?;
-                    writer_file.flush().await?;
-
+                    // 校验在写入之前，防止越界写入
                     if index >= meta.chunk_count {
+                        save_resume_meta(&tmp_path, meta, &completed_chunks);
                         return Err(TransferError::Protocol(format!(
                             "分块索引 {} 超过分块总数 {}",
                             index, meta.chunk_count
                         )));
                     }
-                    completed_chunks.push(index);
-                    processed = (index + 1) * CHUNK_SIZE;
-                    if processed > meta.size {
-                        processed = meta.size;
-                    }
-
-                    if completed_chunks.len() % 8 == 0 || index == meta.chunk_count - 1 {
+                    let expected_offset = match index.checked_mul(CHUNK_SIZE) {
+                        Some(v) => v,
+                        None => {
+                            save_resume_meta(&tmp_path, meta, &completed_chunks);
+                            return Err(TransferError::Protocol(format!(
+                                "分块 index {} * CHUNK_SIZE 溢出",
+                                index
+                            )));
+                        }
+                    };
+                    if offset != expected_offset {
                         save_resume_meta(&tmp_path, meta, &completed_chunks);
+                        return Err(TransferError::Protocol(format!(
+                            "分块 offset 不匹配: 期望 {} 收到 {}",
+                            expected_offset, offset
+                        )));
+                    }
+                    // 去重：重复分块仅 ACK，不重复写入
+                    if !completed_chunks.contains(&index) {
+                        writer_file
+                            .seek(std::io::SeekFrom::Start(offset))
+                            .await?;
+                        writer_file.write_all(&chunk_data).await?;
+                        writer_file.flush().await?;
+                        completed_chunks.push(index);
+                        processed += chunk_data.len() as u64;
+
+                        if completed_chunks.len() % 8 == 0 || index == meta.chunk_count - 1 {
+                            save_resume_meta(&tmp_path, meta, &completed_chunks);
+                        }
                     }
                 }
 
@@ -607,6 +759,7 @@ async fn receive_file_chunked(
             break;
         }
     }
+    } // end if completed_chunks.len() < meta.chunk_count
 
     {
         let dest_sync = tmp_path.clone();
@@ -692,12 +845,30 @@ async fn receive_file_stream(
     let mut last_progress = Instant::now();
     while remaining > 0 {
         if cancel.is_cancelled() {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(TransferError::Protocol("接收已取消".to_string()));
+            // G6: 保留 .part 文件供下次续传，不删除已验证的进度
+            return Err(TransferError::Protocol("接收已取消（已保留进度，可续传）".to_string()));
         }
         let to_read = remaining.min(buf.len() as u64) as usize;
-        let n = reader.read_exact(&mut buf[..to_read]).await?;
-        writer_file.write_all(&buf[..n]).await?;
+        // G3: 数据读取增加超时，防止慢速发送方 DoS
+        let n = match tokio::time::timeout(
+            READ_DATA_TIMEOUT,
+            reader.read_exact(&mut buf[..to_read]),
+        )
+        .await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(TransferError::Io(e)),
+            Err(_) => {
+                return Err(TransferError::Protocol(
+                    "读取数据超时（已保留进度，可续传）".to_string(),
+                ));
+            }
+        };
+        // G11: write_all 失败时截断回已确认长度，防止 .part 文件大于 processed
+        if let Err(e) = writer_file.write_all(&buf[..n]).await {
+            let _ = writer_file.set_len(processed).await;
+            return Err(TransferError::Io(e));
+        }
         remaining -= n as u64;
         processed += n as u64;
         if last_progress.elapsed() >= PROGRESS_INTERVAL || remaining == 0 {
@@ -730,6 +901,8 @@ async fn receive_file_stream(
         .map_err(|e| TransferError::Protocol(format!("哈希计算任务失败: {e}")))??;
     if actual_hash != meta.hash {
         let _ = tokio::fs::remove_file(&tmp_path).await;
+        // G13: 清理可能残留的续传元数据，与 iroh 路径保持一致
+        cleanup_resume_meta(&tmp_path);
         return Err(TransferError::HashMismatch {
             expected: meta.hash.clone(),
             actual: actual_hash,
@@ -737,6 +910,8 @@ async fn receive_file_stream(
     }
 
     tokio::fs::rename(&tmp_path, &dest).await?;
+    // G12: rename 后清理续传元数据，与 iroh 路径保持一致
+    cleanup_resume_meta(&tmp_path);
 
     Ok(())
 }
@@ -778,7 +953,8 @@ pub fn available_space(path: &std::path::Path) -> std::io::Result<u64> {
         if ret != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(statvfs.f_bavail as u64 * statvfs.f_frsize as u64)
+        // G14: 使用 saturating_mul 防止超大文件系统上乘法溢出
+        Ok((statvfs.f_bavail as u64).saturating_mul(statvfs.f_frsize as u64))
     }
 }
 
