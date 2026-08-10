@@ -82,9 +82,12 @@ pub fn start_share_server(
                     .route("/u/:token", get(super::handlers::upload_form_handler))
                     .route("/u/:token", post(super::handlers::upload_receive_handler))
                     .route("/", get(root_handler))
-                    // 取消 axum 默认的 2MB body 限制，改用自定义限制
-                    // 上传路由的 multipart 由 handler 内部逐块检查大小
-                    // 下载路由不涉及 body 读取
+                    // 禁用 axum 默认的 2MB body 限制（Multipart 提取器会通过
+                    // with_limited_body() 应用此限制），改用 RequestBodyLimitLayer
+                    // 在 HTTP 层面限制总上传大小。若不禁用，超过 2MB 的文件上传
+                    // 会被 Multipart 提取器拒绝（413），且 handler 不会执行，
+                    // 导致无错误日志。
+                    .layer(axum::extract::DefaultBodyLimit::disable())
                     .layer(tower_http::limit::RequestBodyLimitLayer::new(
                         max_total_upload_size as usize,
                     ))
@@ -310,11 +313,6 @@ mod tests {
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
-            .map(|v| v.to_str().unwrap_or("").to_string())
-            .unwrap_or_default();
-        let disposition = resp
-            .headers()
-            .get(reqwest::header::CONTENT_DISPOSITION)
             .map(|v| v.to_str().unwrap_or("").to_string())
             .unwrap_or_default();
         let body = resp.text().await.unwrap_or_default();
@@ -614,6 +612,109 @@ mod tests {
         }
         assert!(found_file1, "ZIP 应包含 file1.txt");
         assert!(found_file2, "ZIP 应包含 subdir/file2.txt");
+
+        let _ = stop_tx.send(());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 上传回归：非法文件名应快速返回 400，不能因为丢弃 multipart 剩余流而卡住请求
+    #[tokio::test]
+    async fn test_upload_invalid_filename_returns_400_without_hanging() {
+        let mut base = std::env::temp_dir();
+        base.push(format!("autosync_upload_invalid_name_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mgr = ShareManager::new_in_memory();
+        let record = mgr
+            .create_share(
+                ShareKind::Upload {
+                    dir: base.clone(),
+                    allow_overwrite: false,
+                },
+                None,
+                None,
+                "上传非法文件名测试".to_string(),
+                None,
+            )
+            .unwrap();
+
+        let (port, stop_tx) = start_share_server(mgr, 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+        let client = reqwest::Client::new();
+        let boundary = "autosync-boundary-invalid";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--{boundary}--\r\n"
+        );
+
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client
+                .post(format!("http://127.0.0.1:{}/u/{}", port, record.token))
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(body)
+                .send(),
+        )
+        .await;
+
+        let resp = resp.expect("请求不应卡住超时").unwrap();
+        assert_eq!(resp.status(), 400, "非法文件名应返回 400");
+
+        let _ = stop_tx.send(());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 上传回归：磁盘空间检查应基于本次实际写入量，而不是配置的总上传上限
+    #[tokio::test]
+    async fn test_upload_tiny_file_not_blocked_by_large_total_limit() {
+        let mut base = std::env::temp_dir();
+        base.push(format!("autosync_upload_tiny_file_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mgr = ShareManager::new_in_memory();
+        let record = mgr
+            .create_share(
+                ShareKind::Upload {
+                    dir: base.clone(),
+                    allow_overwrite: false,
+                },
+                None,
+                None,
+                "上传空间判断测试".to_string(),
+                None,
+            )
+            .unwrap();
+
+        let huge_total_limit = u64::MAX / 4;
+        let (port, stop_tx) = start_share_server(mgr, 0, 1024 * 1024, huge_total_limit).unwrap();
+        let client = reqwest::Client::new();
+        let boundary = "autosync-boundary-tiny";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"tiny.txt\"\r\nContent-Type: text/plain\r\n\r\ntiny\r\n--{boundary}--\r\n"
+        );
+
+        let resp = client
+            .post(format!("http://127.0.0.1:{}/u/{}", port, record.token))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resp.status(),
+            200,
+            "小文件上传不应因为 max_total_upload_size 很大而被误判为磁盘不足"
+        );
+        assert_eq!(
+            std::fs::read(base.join("tiny.txt")).unwrap(),
+            b"tiny",
+            "上传文件应成功落盘"
+        );
 
         let _ = stop_tx.send(());
         let _ = std::fs::remove_dir_all(&base);

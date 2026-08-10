@@ -29,13 +29,17 @@ pub mod protocol;
 pub mod sender;
 pub mod server;
 
-pub use discovery::{DiscoveredDevice, DiscoveryHandle, PROTOCOL_VERSION, SERVICE_TYPE};
-pub use error::{Result, TransferError};
+pub use discovery::{DiscoveredDevice, DiscoveryHandle};
 pub use netbird::{start_netbird_send, NetbirdDevice};
-pub use p2p_iroh::{start_iroh_send, start_iroh_server, IrohDevice, IrohServerStartResult, IrohTransferHandle};
-pub use protocol::{FileMeta, TransferDirection, TransferMessage, TransferStats};
+pub use p2p_iroh::{start_iroh_send, start_iroh_server, IrohTransferHandle};
+pub use protocol::{TransferDirection, TransferStats};
 pub use sender::start_send;
 pub use server::{start_server, ServerHandle};
+
+/// 生成一次性握手令牌，用于限制未获授权的接收连接。
+pub fn generate_access_token() -> String {
+    format!("{:016x}", rand::random::<u64>())
+}
 
 /// 连接模式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -69,6 +73,7 @@ impl ConnectionMode {
 
 /// 传输进度（发送方/接收方共用，通过 channel 回传主线程）
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct TransferProgress {
     /// 当前文件名
     pub current_file: String,

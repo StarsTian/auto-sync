@@ -180,6 +180,27 @@ fn render_local_settings(ui: &mut egui::Ui, app: &mut AutosyncApp) {
             }
         }
 
+        if locked
+            && matches!(
+                app.transfer_mode,
+                crate::transfer::ConnectionMode::Local | crate::transfer::ConnectionMode::NetBird
+            )
+            && !app.transfer_auth_token.is_empty()
+        {
+            ui.add_space(theme::SP_XS);
+            ui.horizontal(|ui| {
+                ui.colored_label(theme::TEXT_MUTED, "接收口令");
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.transfer_auth_token.clone())
+                        .desired_width(220.0)
+                        .interactive(false),
+                );
+                if ui.button("复制").clicked() {
+                    ui.output_mut(|o| o.copied_text = app.transfer_auth_token.clone());
+                }
+            });
+        }
+
         ui.add_space(theme::SP_XS);
         let hint = match app.transfer_mode {
             crate::transfer::ConnectionMode::Local => {
@@ -354,9 +375,18 @@ fn render_netbird_connection_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
             );
         });
         ui.add_space(theme::SP_XS);
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::TEXT_MUTED, "对端接收口令");
+            ui.add(
+                egui::TextEdit::singleline(&mut app.transfer_netbird_target_token)
+                    .desired_width(220.0)
+                    .hint_text("对端显示的接收口令"),
+            );
+        });
+        ui.add_space(theme::SP_XS);
         ui.colored_label(
             theme::TEXT_MUTED,
-            egui::RichText::new("提示：需在两台设备上安装 NetBird 客户端并加入同一网络。对端端口为接收服务启动后显示的端口号。").size(11.0),
+            egui::RichText::new("提示：需在两台设备上安装 NetBird 客户端并加入同一网络。对端端口和接收口令均由对端接收服务启动后显示。").size(11.0),
         );
     });
 }
@@ -459,7 +489,19 @@ fn render_send_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
 
         // 统计行
         let count = app.transfer_selected_files.len();
-        let total = total_size(&app.transfer_selected_files);
+        // U3: 仅在文件列表长度变化时重新计算总大小，避免每帧对每个文件做 metadata
+        let total = if app
+            .transfer_size_cache
+            .as_ref()
+            .map(|(n, _)| *n == count)
+            .unwrap_or(false)
+        {
+            app.transfer_size_cache.as_ref().unwrap().1
+        } else {
+            let t = total_size(&app.transfer_selected_files);
+            app.transfer_size_cache = Some((count, t));
+            t
+        };
         ui_helpers::stat_row(ui, "文件总数", &count.to_string());
         ui_helpers::stat_row(ui, "总大小", &format_bytes(total));
 
@@ -476,6 +518,7 @@ fn render_send_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
             crate::transfer::ConnectionMode::NetBird => {
                 !app.transfer_netbird_target_ip.trim().is_empty()
                     && !app.transfer_netbird_target_port.trim().is_empty()
+                    && !app.transfer_netbird_target_token.trim().is_empty()
                     && count > 0
                     && !app.transfer_sending
             }
@@ -729,6 +772,13 @@ fn render_results(ui: &mut egui::Ui, app: &mut AutosyncApp) {
             if !stats.peer_device.is_empty() {
                 ui.add_space(theme::SP_XS);
                 ui_helpers::stat_row(ui, "对端设备", &stats.peer_device);
+            }
+        }
+
+        if app.transfer_stats.is_some() || app.transfer_receive_stats.is_some() {
+            ui.add_space(theme::SP_SM);
+            if ui.button("清除结果").clicked() {
+                app.clear_transfer_results();
             }
         }
     });

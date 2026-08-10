@@ -57,6 +57,7 @@ enum SpaceScanResult {
 
 /// 同步历史记录条目
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct SyncHistoryEntry {
     time: String,
     copied: u64,
@@ -69,6 +70,7 @@ struct SyncHistoryEntry {
 
 /// 定时同步状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 enum ScheduledSyncState {
     Idle,
     Running,
@@ -168,6 +170,10 @@ pub struct AutosyncApp {
     form_scheduled_sync_enabled: bool,
     /// 定时同步间隔（分钟）
     form_scheduled_sync_interval_min: u64,
+    /// 分享上传收件箱默认保存目录（表单）
+    form_share_save_dir: String,
+    /// 分享单文件上传大小上限（MB，表单）
+    form_share_max_upload_mb: String,
     /// 保存提示信息
     form_message: String,
 
@@ -246,6 +252,8 @@ pub struct AutosyncApp {
     transfer_server_stop: Option<crate::transfer::ServerHandle>,
     /// 接收服务绑定的端口（用于 mDNS 注册）
     transfer_server_port: u16,
+    /// 当前接收服务的握手令牌
+    transfer_auth_token: String,
     /// 发现的设备列表
     transfer_devices: Vec<crate::transfer::DiscoveredDevice>,
     /// 发现服务句柄
@@ -257,6 +265,8 @@ pub struct AutosyncApp {
     transfer_selected_device: Option<usize>,
     /// 选中的待发送文件列表
     transfer_selected_files: Vec<PathBuf>,
+    /// 文件总大小缓存（U3：避免每帧对每个文件做 metadata 系统调用卡 UI）
+    transfer_size_cache: Option<(usize, u64)>,
     /// 是否正在发送
     transfer_sending: bool,
     /// 发送进度接收端
@@ -320,6 +330,8 @@ pub struct AutosyncApp {
     transfer_netbird_target_name: String,
     /// NetBird 对端端口输入框
     transfer_netbird_target_port: String,
+    /// NetBird 对端握手令牌输入框
+    transfer_netbird_target_token: String,
     /// iroh 接收服务启动结果接收端（返回 endpoint_id + handle 或错误）
     transfer_iroh_start_rx: Option<
         crossbeam_channel::Receiver<
@@ -362,6 +374,8 @@ pub struct AutosyncApp {
     share_list_cache: Vec<crate::share::ShareRecord>,
     /// 创建分享表单：路径
     share_form_path: String,
+    /// 创建分享表单：路径对应的大小缓存（U2：避免每帧同步扫描大目录卡 UI）
+    share_form_size_cache: Option<(String, (u64, u64))>,
     /// 创建分享表单：类型（0=文件下载 1=目录下载 2=上传收件箱）
     share_form_kind: u8,
     /// 创建分享表单：过期预设
@@ -410,8 +424,12 @@ pub struct AutosyncApp {
     screen_stats: crate::screen_share::ScreenStats,
     /// 投屏错误消息（最近一条，显示后清空）
     screen_error: Option<String>,
-    /// macOS 屏幕录制权限缺失标志
+    /// macOS 权限缺失标志（屏幕录制或麦克风）
     screen_permission_denied: bool,
+    /// 权限缺失类型：None 表示未缺失，Some(kind) 表示缺失的具体权限
+    screen_permission_kind: Option<crate::screen_share::PermissionKind>,
+    /// 发送方是否已成功发起投屏（信令服务+mDNS 注册完成）
+    screen_started: bool,
     /// 发送方配置：目标帧率
     screen_fps: u32,
     /// 发送方配置：VP8 目标码率 (bps)
@@ -439,8 +457,9 @@ struct ServerStartResult {
 /// 加载系统 CJK 字体 + 符号字体并注入 egui，解决中文与 Unicode 符号显示为方框（tofu）的问题。
 ///
 /// egui 默认字体仅含拉丁字形，不含中文与大部分 Unicode 符号。这里按平台尝试加载：
-/// 1. 系统中文字体（PingFang/微软雅黑/Noto CJK 等）— 解决中文
-/// 2. 系统符号字体（Apple Symbols/Segoe UI Symbol/DejaVu 等）— 解决 ⇆ ⇄ ◷ ▣ ⚙ ≡ ● ✕ ↑ 等符号
+/// 1. 系统中文字体（PingFang/微软雅黑/Noto CJK 等）- 解决中文
+/// 2. 系统符号字体（Apple Symbols/Segoe UI Symbol/DejaVu 等）- 解决 ⇆ ⇄ ◷ ▣ ⚙ ≡ ● ✕ ↑ 等符号
+///
 /// 将其作为 Proportional 与 Monospace 字体族的回退项追加到列表末尾：
 /// 拉丁字符仍用默认字体渲染，中文/符号自动回退到对应字体。
 fn setup_cjk_fonts(ctx: &egui::Context) {
@@ -585,6 +604,8 @@ impl AutosyncApp {
             form_detect_renames: config.detect_renames,
             form_scheduled_sync_enabled: config.scheduled_sync_enabled,
             form_scheduled_sync_interval_min: config.scheduled_sync_interval_min,
+            form_share_save_dir: config.share_save_dir.clone(),
+            form_share_max_upload_mb: (config.share_max_upload_size / (1024 * 1024)).to_string(),
             volumes: list_volumes(),
             config,
             config_missing,
@@ -657,11 +678,13 @@ impl AutosyncApp {
             transfer_server_starting: false,
             transfer_server_stop: None,
             transfer_server_port: 0,
+            transfer_auth_token: String::new(),
             transfer_devices: Vec::new(),
             transfer_discovery: None,
             transfer_device_rx: None,
             transfer_selected_device: None,
             transfer_selected_files: Vec::new(),
+            transfer_size_cache: None,
             transfer_sending: false,
             transfer_progress_rx: None,
             transfer_result_rx: None,
@@ -691,6 +714,7 @@ impl AutosyncApp {
             transfer_netbird_target_ip: String::new(),
             transfer_netbird_target_name: String::new(),
             transfer_netbird_target_port: "0".to_string(),
+            transfer_netbird_target_token: String::new(),
             transfer_iroh_start_rx: None,
             update_check_rx: None,
             update_status: None,
@@ -708,12 +732,13 @@ impl AutosyncApp {
             share_selected_ip: 0,
             share_list_cache: Vec::new(),
             share_form_path: String::new(),
+            share_form_size_cache: None,
             share_form_kind: 0,
             share_form_expire: crate::share::ShareExpirePreset::Never,
             share_form_max_downloads: String::new(),
             share_form_label: String::new(),
             share_form_password: String::new(),
-            share_form_port: share_form_port,
+            share_form_port,
             share_last_token: None,
             share_message: String::new(),
             share_start_rx: None,
@@ -732,6 +757,8 @@ impl AutosyncApp {
             screen_stats: crate::screen_share::ScreenStats::default(),
             screen_error: None,
             screen_permission_denied: false,
+            screen_permission_kind: None,
+            screen_started: false,
             screen_fps: 30,
             screen_bitrate: 4_000_000,
             screen_display_idx: 0,
@@ -878,6 +905,19 @@ impl AutosyncApp {
                 self.sync_eta_secs = None;
             }
         }
+    }
+
+    /// 清除同步历史记录
+    fn clear_sync_history(&mut self) {
+        self.sync_history.clear();
+        logger::push_log("INFO", "已清除同步历史记录");
+    }
+
+    /// 清除上次同步/预览结果
+    fn clear_sync_results(&mut self) {
+        self.sync_stats = None;
+        self.sync_log.clear();
+        self.last_sync_time = None;
     }
 
     /// 启动同步请求：先做磁盘空间检查，空间不足时弹框让用户确认。
@@ -1044,8 +1084,7 @@ impl AutosyncApp {
         let config = self.config.clone();
         let mode = self.sync_mode;
         thread::spawn(move || {
-            let mut total = SyncStats::default();
-            total.dry_run = dry_run;
+            let mut total = SyncStats { dry_run, ..Default::default() };
             // 取消后跳过剩余目标，避免在已取消情况下继续跑后续目标
             for (name, target_path) in reachable {
                 if cancel_for_thread.is_cancelled() {
@@ -1465,6 +1504,8 @@ impl AutosyncApp {
     fn start_local_transfer_server(&mut self) {
         let save_dir = PathBuf::from(&self.transfer_save_dir);
         let device_name = self.transfer_device_name.clone();
+        self.transfer_auth_token = crate::transfer::generate_access_token();
+        let auth_token = self.transfer_auth_token.clone();
         // 接收服务的 progress/result channel：主线程持有 rx，服务线程持有 tx
         let (progress_tx, progress_rx) =
             crossbeam_channel::bounded::<crate::transfer::TransferProgress>(64);
@@ -1497,6 +1538,7 @@ impl AutosyncApp {
                         progress_tx,
                         result_tx,
                         cancel,
+                        auth_token.clone(),
                     ).map_err(|e| format!("启动 TCP 服务失败: {e}"))?;
 
                     // 2. 启动 mDNS 发现（注册本机服务 + 浏览其他设备）
@@ -1504,7 +1546,7 @@ impl AutosyncApp {
                         Vec<crate::transfer::DiscoveredDevice>
                     >(16);
                     let disc = crate::transfer::discovery::start(
-                        &device_name, port, dev_tx,
+                        &device_name, port, &auth_token, dev_tx,
                     ).map_err(|e| format!("启动 mDNS 发现失败: {e}"))?;
 
                     Ok(ServerStartResult { port, handle, discovery: disc, device_rx: dev_rx })
@@ -1593,6 +1635,7 @@ impl AutosyncApp {
         self.transfer_server_running = false;
         self.transfer_server_starting = false;
         self.transfer_server_port = 0;
+        self.transfer_auth_token.clear();
         self.transfer_devices.clear();
         self.transfer_selected_device = None;
         logger::push_log("INFO", "接收服务已停止");
@@ -1647,7 +1690,14 @@ impl AutosyncApp {
         self.transfer_result_rx = Some(result_rx);
         self.transfer_cancel = Some(cancel.clone());
 
-        crate::transfer::start_send(target, files, progress_tx, result_tx, cancel);
+        crate::transfer::start_send(
+            target,
+            files,
+            progress_tx,
+            result_tx,
+            cancel,
+            self.transfer_device_name.clone(),
+        );
         logger::push_log("INFO", "开始发送文件");
     }
 
@@ -1685,7 +1735,15 @@ impl AutosyncApp {
         self.transfer_result_rx = Some(result_rx);
         self.transfer_cancel = Some(cancel.clone());
 
-        crate::transfer::start_iroh_send(target_id, target_name, files, progress_tx, result_tx, cancel);
+        crate::transfer::start_iroh_send(
+            target_id,
+            target_name,
+            files,
+            progress_tx,
+            result_tx,
+            cancel,
+            self.transfer_device_name.clone(),
+        );
         logger::push_log("INFO", "开始通过 iroh 发送文件");
     }
 
@@ -1698,8 +1756,13 @@ impl AutosyncApp {
             self.transfer_netbird_target_name.trim().to_string()
         };
         let port: u16 = self.transfer_netbird_target_port.trim().parse().unwrap_or(0);
+        let auth_token = self.transfer_netbird_target_token.trim().to_string();
         if ip.is_empty() || port == 0 {
             logger::push_log("WARN", "未输入有效的对端 IP 或端口");
+            return;
+        }
+        if auth_token.is_empty() {
+            logger::push_log("WARN", "未输入对端接收口令");
             return;
         }
         if self.transfer_selected_files.is_empty() {
@@ -1710,6 +1773,7 @@ impl AutosyncApp {
             name,
             overlay_ip: ip,
             port,
+            auth_token,
         };
         let (progress_tx, progress_rx) =
             crossbeam_channel::bounded::<crate::transfer::TransferProgress>(64);
@@ -1729,7 +1793,14 @@ impl AutosyncApp {
         self.transfer_result_rx = Some(result_rx);
         self.transfer_cancel = Some(cancel.clone());
 
-        crate::transfer::start_netbird_send(target, files, progress_tx, result_tx, cancel);
+        crate::transfer::start_netbird_send(
+            target,
+            files,
+            progress_tx,
+            result_tx,
+            cancel,
+            self.transfer_device_name.clone(),
+        );
         logger::push_log("INFO", "开始通过 NetBird 发送文件");
     }
 
@@ -1739,6 +1810,14 @@ impl AutosyncApp {
             cancel.cancel();
             logger::push_log("WARN", "用户已请求取消发送");
         }
+    }
+
+    /// 清除传输结果统计
+    fn clear_transfer_results(&mut self) {
+        self.transfer_stats = None;
+        self.transfer_receive_stats = None;
+        self.transfer_receive_counts = (0, 0, 0);
+        self.transfer_log.clear();
     }
 
     /// 每帧轮询传输相关通道：启动结果 / 设备列表 / 发送进度 / 发送结果 / 接收进度 / 接收结果。
@@ -1976,9 +2055,9 @@ impl AutosyncApp {
 
         let manager = self.share_manager.clone().unwrap();
         let port: u16 = self.share_form_port.parse().unwrap_or(0);
-        // 单文件上限用配置；单次请求总上限 = 单文件上限 × 32（允许批量上传，但防 OOM）
+        // 单文件上限用配置；单次请求总上限 = 单文件上限 × 4（允许批量上传，但防 OOM）
         let max_upload = self.config.share_max_upload_size;
-        let max_total = max_upload.saturating_mul(32);
+        let max_total = max_upload.saturating_mul(4);
 
         let (start_tx, start_rx) =
             crossbeam_channel::bounded::<std::result::Result<(u16, crate::share::ShareStopTx), String>>(1);
@@ -2096,7 +2175,11 @@ impl AutosyncApp {
                     allow_overwrite: false,
                 }
             }
-            _ => unreachable!(),
+            _ => {
+                // 防御：异常的 share_form_kind 值（配置损坏等），不 panic
+                self.share_message = "无效的分享类型".to_string();
+                return;
+            }
         };
 
         let max_downloads = if self.share_form_max_downloads.is_empty() {
@@ -2152,6 +2235,24 @@ impl AutosyncApp {
                 self.share_message = format!("切换失败: {e}");
             }
             self.refresh_share_list();
+        }
+    }
+
+    /// 清除所有分享
+    fn clear_all_shares(&mut self) {
+        if let Some(mgr) = &self.share_manager {
+            match mgr.clear_all() {
+                Ok(n) => {
+                    self.share_message = format!("已清除 {} 个分享", n);
+                    self.share_last_token = None;
+                    self.refresh_share_list();
+                    logger::push_log("INFO", &format!("已清除所有分享记录 ({} 个)", n));
+                }
+                Err(e) => {
+                    self.share_message = format!("清除失败: {e}");
+                    logger::push_log("ERROR", &e.to_string());
+                }
+            }
         }
     }
 
@@ -2252,9 +2353,27 @@ impl AutosyncApp {
                     self.screen_connected_sender = Some(device_name);
                 }
                 ScreenShareEvent::Disconnected => {
+                    // 若从未连接成功就断开，说明连接被发送方立即拒绝，
+                    // 显示错误提示而非静默回到 Idle（避免"闪退"体验）
+                    if self.screen_connected_sender.is_none()
+                        && self.screen_mode
+                            == crate::screen_share::ScreenShareMode::Receiver
+                    {
+                        self.screen_error = Some(
+                            "连接被发送方断开，请确认发送方投屏已正常启动".to_string(),
+                        );
+                    }
                     self.screen_connected_sender = None;
-                    // 接收方断开后停止投屏
-                    self.stop_screen_share();
+                    // 接收方模式下若 mDNS 浏览仍在运行，仅断开连接返回列表，
+                    // 而非完全停止（返回 Idle），让用户可重新选择发送方。
+                    if self.screen_mode
+                        == crate::screen_share::ScreenShareMode::Receiver
+                        && self.screen_discovery.is_some()
+                    {
+                        self.disconnect_screen_receiver();
+                    } else {
+                        self.stop_screen_share();
+                    }
                 }
                 ScreenShareEvent::FrameReady { .. } => {
                     // 帧拉取在渲染时进行（screen_share_page::render）
@@ -2283,16 +2402,34 @@ impl AutosyncApp {
                 ScreenShareEvent::Error(msg) => {
                     logger::push_log("ERROR", &format!("投屏错误: {msg}"));
                     self.screen_error = Some(msg);
-                    // 统一清理所有投屏状态：句柄、mDNS、runtime、UI 状态等
-                    // 避免接收方错误退出后 runtime_handle 失效导致 send_chat panic
-                    self.stop_screen_share();
+                    // 统一清理投屏连接状态。
+                    // 接收方模式下若 mDNS 浏览仍在运行，仅断开连接返回列表，
+                    // 让用户可重新选择发送方；否则完全停止。
+                    if self.screen_mode
+                        == crate::screen_share::ScreenShareMode::Receiver
+                        && self.screen_discovery.is_some()
+                    {
+                        self.disconnect_screen_receiver();
+                    } else {
+                        self.stop_screen_share();
+                    }
                 }
-                ScreenShareEvent::PermissionDenied => {
+                ScreenShareEvent::PermissionDenied(kind) => {
                     self.screen_permission_denied = true;
+                    self.screen_permission_kind = Some(kind);
+                    let kind_name = match kind {
+                        crate::screen_share::PermissionKind::ScreenRecording => "屏幕录制",
+                        crate::screen_share::PermissionKind::Microphone => "麦克风",
+                    };
                     logger::push_log(
                         "WARN",
-                        "macOS 屏幕录制权限缺失，请在系统设置中授权",
+                        &format!("macOS {}权限缺失，请在系统设置中授权", kind_name),
                     );
+                    // 屏幕录制权限缺失：捕获线程已退出，必须停止投屏。
+                    // 麦克风权限缺失：仅音频采集线程退出，屏幕捕获正常，不停止投屏。
+                    if kind == crate::screen_share::PermissionKind::ScreenRecording {
+                        self.stop_screen_share();
+                    }
                 }
             }
         }
@@ -2314,9 +2451,31 @@ impl AutosyncApp {
         self.screen_viewers.clear();
         self.screen_connected_sender = None;
         self.screen_signal_port = 0;
+        self.screen_started = false;
         self.screen_stats = crate::screen_share::ScreenStats::default();
         self.screen_texture = None;
+        // 权限缺失标志保留：stop 由权限事件触发时，UI 仍需显示权限横幅引导用户授权
         // 保留聊天历史以便用户回顾
+    }
+
+    /// 断开接收方 WebRTC 连接，但保持 mDNS 浏览继续运行。
+    ///
+    /// 用于接收方已连接后点击"返回列表"：
+    /// 仅清理 PeerConnection / runtime / 视频纹理，
+    /// 保留 discovery 句柄与设备列表通道，用户可重新选择发送方连接。
+    fn disconnect_screen_receiver(&mut self) {
+        if self.screen_handle.is_some() {
+            logger::push_log("INFO", "断开投屏接收方连接，返回发送方列表");
+        }
+        // 仅清理连接相关句柄，保留 discovery 浏览
+        self.screen_handle.take();
+        self.screen_receiver_state.take();
+        self.screen_event_rx = None;
+        self.screen_connected_sender = None;
+        self.screen_stats = crate::screen_share::ScreenStats::default();
+        self.screen_texture = None;
+        // screen_mode 保持 Receiver，screen_discovery 与 screen_device_rx 保留
+        // screen_senders 保留当前已发现的列表
     }
 
     /// 启动投屏发送方
@@ -2366,11 +2525,27 @@ impl AutosyncApp {
                 self.screen_viewers.clear();
                 self.screen_error = None;
                 self.screen_permission_denied = false;
+                self.screen_permission_kind = None;
+                self.screen_started = true;
                 logger::push_log("INFO", &format!("投屏发送方已启动，信令端口 {port}"));
             }
             Err(e) => {
-                self.screen_error = Some(format!("启动投屏失败: {e}"));
-                logger::push_log("ERROR", &format!("启动投屏发送方失败: {e}"));
+                // 区分权限缺失与其它错误：权限缺失走专门的权限横幅（带"重新检测"按钮）
+                if matches!(
+                    e,
+                    crate::screen_share::error::ScreenShareError::PermissionDenied
+                ) {
+                    self.screen_permission_denied = true;
+                    self.screen_permission_kind =
+                        Some(crate::screen_share::PermissionKind::ScreenRecording);
+                    logger::push_log(
+                        "WARN",
+                        "macOS 屏幕录制权限缺失，请在系统设置中授权",
+                    );
+                } else {
+                    self.screen_error = Some(format!("启动投屏失败: {e}"));
+                    logger::push_log("ERROR", &format!("启动投屏发送方失败: {e}"));
+                }
             }
         }
     }
@@ -2384,13 +2559,27 @@ impl AutosyncApp {
                 self.screen_device_rx = Some(dev_rx);
                 self.screen_senders.clear();
                 self.screen_selected_sender = None;
+                // 仅在浏览启动成功时进入 Receiver 模式
+                self.screen_mode = crate::screen_share::ScreenShareMode::Receiver;
                 logger::push_log("INFO", "开始浏览投屏发送方");
             }
             Err(e) => {
                 self.screen_error = Some(format!("启动 mDNS 浏览失败: {e}"));
                 logger::push_log("ERROR", &format!("启动 mDNS 浏览失败: {e}"));
+                // 浏览失败时保持 Idle，不进入 Receiver 模式
             }
         }
+    }
+
+    /// 刷新投屏发送方列表：停止并重新启动 mDNS 浏览
+    fn refresh_screen_browse(&mut self) {
+        // 停止现有浏览
+        self.screen_discovery.take();
+        self.screen_device_rx = None;
+        self.screen_senders.clear();
+        self.screen_selected_sender = None;
+        // 重新启动浏览
+        self.start_screen_browse();
     }
 
     /// 启动投屏接收方：连接到选中的发送方
@@ -2423,6 +2612,7 @@ impl AutosyncApp {
                 self.screen_mode = crate::screen_share::ScreenShareMode::Receiver;
                 self.screen_error = None;
                 self.screen_permission_denied = false;
+                self.screen_permission_kind = None;
                 logger::push_log("INFO", "投屏接收方已启动");
             }
             Err(e) => {
@@ -2485,7 +2675,11 @@ impl AutosyncApp {
                     false
                 }
             }
-            crate::screen_share::ScreenShareMode::Idle => true,
+            crate::screen_share::ScreenShareMode::Idle => {
+                // Idle 模式下无法发送消息，返回 false 保留输入内容
+                logger::push_log("WARN", "未处于投屏模式，无法发送聊天消息");
+                false
+            }
         };
 
         // 仅发送成功时清空输入框，失败时保留输入内容供用户重试
@@ -2712,5 +2906,53 @@ impl eframe::App for AutosyncApp {
             Duration::from_secs(3)
         };
         ctx.request_repaint_after(repaint_after);
+    }
+}
+
+/// 退出清理：确保后台服务器线程与投屏线程在应用关闭时优雅停止，
+/// 避免端口占用与线程泄漏（R2）。
+///
+/// eframe 的 App trait 没有退出钩子，窗口关闭时直接 drop AutosyncApp。
+/// 若不显式停止，ShareStopTx(oneshot::Sender) drop 不 send -> 分享 HTTP
+/// 服务器线程永久阻塞在 stop_rx.await；传输服务器同理。
+impl Drop for AutosyncApp {
+    fn drop(&mut self) {
+        // 停止投屏（drop ScreenShareHandle 触发 cancel + join）
+        self.screen_handle.take();
+        self.screen_sender_control.take();
+        self.screen_receiver_state.take();
+        self.screen_discovery.take();
+
+        // 停止文件同步 / 空间扫描 / 移动任务（cancel 让后台线程尽快退出）
+        if let Some(c) = &self.sync_cancel {
+            c.cancel();
+        }
+        if let Some(c) = &self.space_scan_cancel {
+            c.cancel();
+        }
+        if let Some(c) = &self.space_move_cancel {
+            c.cancel();
+        }
+        if let Some(c) = &self.transfer_cancel {
+            c.cancel();
+        }
+
+        // 停止分享 HTTP 服务器
+        if let Some(tx) = self.share_server_stop.take() {
+            let _ = tx.send(());
+        }
+
+        // 停止文件传输服务器
+        if let Some(cancel) = &self.transfer_server_cancel {
+            cancel.cancel();
+        }
+        if let Some(mut h) = self.transfer_server_stop.take() {
+            h.stop();
+        }
+        if let Some(mut h) = self.transfer_iroh_handle.take() {
+            h.stop();
+        }
+
+        logger::push_log("INFO", "AutoSync 应用退出，后台服务已停止");
     }
 }

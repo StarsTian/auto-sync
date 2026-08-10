@@ -19,10 +19,10 @@ use axum::body::Body;
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::Json;
 use futures_util::stream;
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
+use tokio::time::{timeout, Duration};
 
 use super::error::ShareError;
 use super::store::{sanitize_filename, ShareKind, ShareManager};
@@ -48,8 +48,12 @@ pub struct DirQuery {
 const MAX_DIR_DEPTH: usize = 32;
 /// 目录文件数上限（防百万文件 OOM）
 const MAX_DIR_FILES: usize = 100_000;
+/// ZIP 打包总字节上限（2 GiB），防止内存中全量打包大目录导致 OOM（S4）
+const MAX_ZIP_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// 上传错误消息列表上限（防 OOM）
 const MAX_UPLOAD_ERRORS: usize = 1000;
+/// 上传处理整体超时（秒），防止慢速/恶意客户端无限期占用连接
+const MAX_UPLOAD_TIMEOUT_SECS: u64 = 300;
 
 /// 共享状态：ShareManager + 配置
 #[derive(Clone)]
@@ -144,8 +148,19 @@ pub async fn upload_receive_handler(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
     Query(query): Query<PwdQuery>,
+    headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
+    // S5: CSRF 防护--校验 Origin/Referer，拒绝跨站 POST。
+    // 浏览器驱动的跨站表单提交会携带攻击者站点的 Origin，与本机不同。
+    // 无 Origin/Referer 的请求（curl 等）不视为浏览器发起，放行。
+    if let Some(deny_msg) = check_csrf_origin(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Html(templates::error_page(403, &deny_msg)),
+        )
+            .into_response();
+    }
     // 1. 校验 token + 密码
     let pwd = query.pwd.as_deref();
     let record = match state.manager.validate_with_password(&token, pwd) {
@@ -163,173 +178,198 @@ pub async fn upload_receive_handler(
         }
     };
 
-    // 2. 确保目标目录存在
-    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Html(templates::error_page(500, &format!("创建目录失败: {e}"))),
-        )
-            .into_response();
-    }
-
-    // 3. 检查磁盘空间（预估需要 max_total_upload_size）
-    if let Ok(avail) = available_space(&dir) {
-        if avail < state.max_total_upload_size {
-            return (
-                StatusCode::INSUFFICIENT_STORAGE,
-                Html(templates::error_page(507, "磁盘空间不足")),
-            )
-                .into_response();
-        }
-    }
-
-    // 4. 逐字段接收 multipart
-    let mut file_count = 0usize;
-    let mut total_bytes = 0u64;
-    let mut errors: Vec<String> = Vec::new();
-
-    while let Ok(Some(mut field)) = multipart.next_field().await {
-        // 4.1 总上传大小检查（防多文件 OOM）
-        if total_bytes >= state.max_total_upload_size {
-            // 总量已达上限，丢弃剩余所有字段
-            errors.push(format!(
-                "总上传量已达上限 ({} bytes)，后续文件被拒绝",
-                state.max_total_upload_size
-            ));
-            while multipart.next_field().await.is_ok() {}
-            break;
-        }
-
-        let raw_name = field.name().unwrap_or("file").to_string();
-        let filename = field
-            .file_name()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| raw_name.clone());
-
-        let safe_name = match sanitize_filename(&filename) {
-            Ok(n) => n,
-            Err(e) => {
-                if errors.len() < MAX_UPLOAD_ERRORS {
-                    errors.push(format!("文件名 '{filename}' 不安全: {e}"));
-                }
-                while field.chunk().await.is_ok() {}
-                continue;
+    // 2-4. 整体上传处理（带超时保护，防止慢速/恶意客户端无限期占用连接）
+    let upload_result = timeout(
+        Duration::from_secs(MAX_UPLOAD_TIMEOUT_SECS),
+        async move {
+            // 2. 确保目标目录存在
+            if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Html(templates::error_page(500, &format!("创建目录失败: {e}"))),
+                )
+                    .into_response();
             }
-        };
 
-        let dest = if allow_overwrite {
-            dir.join(&safe_name)
-        } else {
-            super::store::resolve_conflict(&dir, &safe_name)
-        };
+            // 3. 记录当前可用磁盘空间，后续按实际写入字节递减检查。
+            // 避免把"配置的总上传上限"误当成"本次请求实际需求"。
+            let mut remaining_disk = available_space(&dir).ok();
 
-        // 标记是否成功完成，失败时清理文件
-        let mut file_ok = false;
-        let mut file = match tokio::fs::File::create(&dest).await {
-            Ok(f) => Some(f),
-            Err(e) => {
-                if errors.len() < MAX_UPLOAD_ERRORS {
-                    errors.push(format!("创建文件 '{safe_name}' 失败: {e}"));
+            // 4. 逐字段接收 multipart
+            let mut file_count = 0usize;
+            let mut total_bytes = 0u64;
+            let mut errors: Vec<String> = Vec::new();
+
+            while let Ok(Some(mut field)) = multipart.next_field().await {
+                // 4.1 总上传大小检查（防多文件 OOM）
+                if total_bytes >= state.max_total_upload_size {
+                    // 总量已达上限，丢弃剩余所有字段
+                    errors.push(format!(
+                        "总上传量已达上限 ({} bytes)，后续文件被拒绝",
+                        state.max_total_upload_size
+                    ));
+                    drain_multipart_fields(&mut multipart).await;
+                    break;
                 }
-                while field.chunk().await.is_ok() {}
-                continue;
-            }
-        };
 
-        use tokio::io::AsyncWriteExt;
-        let mut file_size = 0u64;
-        let mut exceeded = false;
-        let mut need_cleanup = false;
+                let raw_name = field.name().unwrap_or("file").to_string();
+                let filename = field
+                    .file_name()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| raw_name.clone());
 
-        loop {
-            match field.chunk().await {
-                Ok(Some(chunk)) => {
-                    file_size += chunk.len() as u64;
-                    // 单文件大小检查
-                    if file_size > state.max_upload_size {
-                        exceeded = true;
-                        need_cleanup = true;
+                let safe_name = match sanitize_filename(&filename) {
+                    Ok(n) => n,
+                    Err(e) => {
                         if errors.len() < MAX_UPLOAD_ERRORS {
-                            errors.push(format!(
-                                "文件 '{safe_name}' 超过单文件大小限制 ({} bytes)",
-                                state.max_upload_size
-                            ));
+                            errors.push(format!("文件名 '{filename}' 不安全: {e}"));
                         }
-                        while field.chunk().await.is_ok() {}
-                        break;
+                        drain_field_chunks(&mut field).await;
+                        continue;
                     }
-                    // 总大小检查
-                    if total_bytes + file_size > state.max_total_upload_size {
-                        need_cleanup = true;
+                };
+
+                let dest = if allow_overwrite {
+                    dir.join(&safe_name)
+                } else {
+                    super::store::resolve_conflict(&dir, &safe_name)
+                };
+
+                // 标记是否成功完成，失败时清理文件
+                let mut file_ok = false;
+                let mut file = match tokio::fs::File::create(&dest).await {
+                    Ok(f) => Some(f),
+                    Err(e) => {
                         if errors.len() < MAX_UPLOAD_ERRORS {
-                            errors.push(format!(
-                                "文件 '{safe_name}' 超过总上传上限 ({} bytes)",
-                                state.max_total_upload_size
-                            ));
+                            errors.push(format!("创建文件 '{safe_name}' 失败: {e}"));
                         }
-                        while field.chunk().await.is_ok() {}
-                        break;
+                        drain_field_chunks(&mut field).await;
+                        continue;
                     }
-                    if let Some(ref mut f) = file {
-                        if let Err(e) = f.write_all(&chunk).await {
+                };
+
+                use tokio::io::AsyncWriteExt;
+                let mut file_size = 0u64;
+                let mut need_cleanup = false;
+
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            file_size += chunk.len() as u64;
+                            // 单文件大小检查
+                            if file_size > state.max_upload_size {
+                                need_cleanup = true;
+                                if errors.len() < MAX_UPLOAD_ERRORS {
+                                    errors.push(format!(
+                                        "文件 '{safe_name}' 超过单文件大小限制 ({} bytes)",
+                                        state.max_upload_size
+                                    ));
+                                }
+                                drain_field_chunks(&mut field).await;
+                                break;
+                            }
+                            // 总大小检查
+                            if total_bytes + file_size > state.max_total_upload_size {
+                                need_cleanup = true;
+                                if errors.len() < MAX_UPLOAD_ERRORS {
+                                    errors.push(format!(
+                                        "文件 '{safe_name}' 超过总上传上限 ({} bytes)",
+                                        state.max_total_upload_size
+                                    ));
+                                }
+                                drain_field_chunks(&mut field).await;
+                                break;
+                            }
+                            if let Some(ref mut remain) = remaining_disk {
+                                let chunk_len = chunk.len() as u64;
+                                if *remain < chunk_len {
+                                    need_cleanup = true;
+                                    if errors.len() < MAX_UPLOAD_ERRORS {
+                                        errors.push(format!("磁盘空间不足，无法写入 '{safe_name}'"));
+                                    }
+                                    drain_field_chunks(&mut field).await;
+                                    break;
+                                }
+                            }
+                            if let Some(ref mut f) = file {
+                                if let Err(e) = f.write_all(&chunk).await {
+                                    need_cleanup = true;
+                                    if errors.len() < MAX_UPLOAD_ERRORS {
+                                        errors.push(format!("写入 '{safe_name}' 失败: {e}"));
+                                    }
+                                    break;
+                                }
+                                if let Some(ref mut remain) = remaining_disk {
+                                    *remain = remain.saturating_sub(chunk.len() as u64);
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            // 正常结束：仅在无清理标记时视为成功
+                            file_ok = !need_cleanup;
+                            break;
+                        }
+                        Err(e) => {
+                            // 网络中断等错误：需要清理部分写入的文件
                             need_cleanup = true;
                             if errors.len() < MAX_UPLOAD_ERRORS {
-                                errors.push(format!("写入 '{safe_name}' 失败: {e}"));
+                                errors.push(format!("读取 '{safe_name}' 数据失败: {e}"));
                             }
                             break;
                         }
                     }
                 }
-                Ok(None) => {
-                    // 正常结束
-                    file_ok = !exceeded && !need_cleanup;
-                    break;
-                }
-                Err(e) => {
-                    // 网络中断等错误：需要清理部分写入的文件
-                    need_cleanup = true;
-                    if errors.len() < MAX_UPLOAD_ERRORS {
-                        errors.push(format!("读取 '{safe_name}' 数据失败: {e}"));
+
+                // 关闭文件句柄
+                if file_ok {
+                    if let Some(ref mut f) = file {
+                        let _ = f.sync_all().await;
                     }
-                    break;
+                    file_count += 1;
+                    total_bytes += file_size;
+                    crate::logger::push_log(
+                        "INFO",
+                        &format!(
+                            "分享上传: {safe_name} ({} bytes) -> {}",
+                            file_size,
+                            dest.display()
+                        ),
+                    );
+                }
+
+                // 清理失败文件（文件句柄已通过 take 或 scope 结束释放）
+                if need_cleanup {
+                    drop(file.take());
+                    let _ = tokio::fs::remove_file(&dest).await;
                 }
             }
-        }
 
-        // 关闭文件句柄
-        if file_ok {
-            if let Some(ref mut f) = file {
-                let _ = f.sync_all().await;
+            if file_count == 0 && !errors.is_empty() {
+                crate::logger::push_log("WARN", &format!("分享上传失败: {}", errors.join("; ")));
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Html(templates::error_page(400, &errors.join("; "))),
+                )
+                    .into_response();
             }
-            file_count += 1;
-            total_bytes += file_size;
-            crate::logger::push_log(
-                "INFO",
-                &format!(
-                    "分享上传: {safe_name} ({} bytes) -> {}",
-                    file_size,
-                    dest.display()
-                ),
-            );
-        }
 
-        // 清理失败文件（文件句柄已通过 take 或 scope 结束释放）
-        if need_cleanup {
-            drop(file.take());
-            let _ = tokio::fs::remove_file(&dest).await;
+            let html = templates::upload_success_page(file_count, total_bytes);
+            (StatusCode::OK, Html(html)).into_response()
+        },
+    )
+    .await;
+
+    match upload_result {
+        Ok(response) => response,
+        Err(_elapsed) => {
+            crate::logger::push_log("WARN", "分享上传超时，连接被关闭");
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                Html(templates::error_page(408, "上传超时，请重试")),
+            )
+                .into_response()
         }
     }
-
-    if file_count == 0 && !errors.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Html(templates::error_page(400, &errors.join("; "))),
-        )
-            .into_response();
-    }
-
-    let html = templates::upload_success_page(file_count, total_bytes);
-    (StatusCode::OK, Html(html)).into_response()
 }
 
 /// 文件下载（流式）
@@ -383,11 +423,13 @@ async fn serve_file(path: &std::path::Path, label: &str) -> Response {
     );
     headers.insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&disposition).unwrap(),
+        // M4: from_str 可能因 filename 含非法字节失败，降级为不含文件名的安全值
+        HeaderValue::from_str(&disposition).unwrap_or_else(|_| HeaderValue::from_static("attachment")),
     );
     headers.insert(
         header::CONTENT_LENGTH,
-        HeaderValue::from_str(&file_size.to_string()).unwrap(),
+        HeaderValue::from_str(&file_size.to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("0")),
     );
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
 
@@ -545,6 +587,9 @@ fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// 目录打包 ZIP 流式下载
+///
+/// 先通过 oneshot 获取打包结果，若失败则返回错误页面（而非静默返回空响应），
+/// 成功后通过 mpsc 分块流式发送 ZIP 数据。
 async fn serve_dir_zip(path: &std::path::Path, label: &str) -> Response {
     let dir_name = path
         .file_name()
@@ -552,6 +597,8 @@ async fn serve_dir_zip(path: &std::path::Path, label: &str) -> Response {
         .unwrap_or_else(|| label.to_string());
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(16);
+    // oneshot 用于在流式响应开始前传递打包结果（成功或错误消息）
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel::<Option<String>>();
     let base = path.to_path_buf();
 
     tokio::task::spawn_blocking(move || {
@@ -564,6 +611,7 @@ async fn serve_dir_zip(path: &std::path::Path, label: &str) -> Response {
             .compression_method(zip::CompressionMethod::Deflated);
 
         let mut count = 0usize;
+        let mut total_bytes: u64 = 0;
 
         fn add_dir_to_zip(
             base: &std::path::Path,
@@ -571,11 +619,11 @@ async fn serve_dir_zip(path: &std::path::Path, label: &str) -> Response {
             zip: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>,
             options: &zip::write::SimpleFileOptions,
             count: &mut usize,
+            total_bytes: &mut u64,
             depth: usize,
         ) -> std::io::Result<()> {
             if depth > MAX_DIR_DEPTH {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
+                return Err(std::io::Error::other(
                     format!("目录深度超过上限 {}", MAX_DIR_DEPTH),
                 ));
             }
@@ -587,40 +635,62 @@ async fn serve_dir_zip(path: &std::path::Path, label: &str) -> Response {
                     continue;
                 }
                 if ft.is_dir() {
-                    add_dir_to_zip(base, &path, zip, options, count, depth + 1)?;
+                    add_dir_to_zip(base, &path, zip, options, count, total_bytes, depth + 1)?;
                 } else if ft.is_file() {
                     if *count >= MAX_DIR_FILES {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::Other,
+                        return Err(std::io::Error::other(
                             format!("文件数超过上限 {}", MAX_DIR_FILES),
                         ));
                     }
+                    // 总字节上限检查，防止内存 ZIP 超过 MAX_ZIP_TOTAL_BYTES 导致 OOM（S4）
+                    let file_size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    if *total_bytes + file_size > MAX_ZIP_TOTAL_BYTES {
+                        return Err(std::io::Error::other(format!(
+                            "目录总大小超过 ZIP 打包上限 ({} MB)，请分批下载",
+                            MAX_ZIP_TOTAL_BYTES / (1024 * 1024)
+                        )));
+                    }
                     let rel = path.strip_prefix(base).map_err(|e| {
-                        std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+                        std::io::Error::other(e.to_string())
                     })?;
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
                     zip.start_file(&rel_str, *options).map_err(|e| {
-                        std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+                        std::io::Error::other(e.to_string())
                     })?;
                     let mut f = std::fs::File::open(&path)?;
-                    std::io::copy(&mut f, zip)?;
+                    // 用 copy 的返回值累计实际写入字节（比 metadata 更准确）
+                    let written = std::io::copy(&mut f, zip)?;
+                    *total_bytes += written;
                     *count += 1;
                 }
             }
             Ok(())
         }
 
-        let mut had_error = false;
-        if let Err(e) = add_dir_to_zip(&base, &base, &mut zip, &options, &mut count, 0) {
-            crate::logger::push_log("WARN", &format!("ZIP 打包出错: {e}"));
-            had_error = true;
+        let mut zip_error: Option<String> = None;
+        if let Err(e) = add_dir_to_zip(
+            &base,
+            &base,
+            &mut zip,
+            &options,
+            &mut count,
+            &mut total_bytes,
+            0,
+        ) {
+            let msg = format!("ZIP 打包失败: {e}");
+            crate::logger::push_log("WARN", &msg);
+            zip_error = Some(msg);
         }
-        // finish() 返回内部 Cursor<Vec<u8>>；仅在没有错误时发送数据
+
         match zip.finish() {
             Ok(cursor) => {
-                if !had_error {
+                if let Some(err) = zip_error {
+                    // 打包出错：先通过 oneshot 通知错误，再关闭数据通道
+                    let _ = result_tx.send(Some(err));
+                } else {
+                    // 打包成功：先通知成功，再分块发送数据
+                    let _ = result_tx.send(None);
                     let data = cursor.into_inner();
-                    // 分块流式发送，避免一次性发送超大 Vec
                     let chunk_size = 64 * 1024;
                     for chunk in data.chunks(chunk_size) {
                         if tx.blocking_send(Ok(chunk.to_vec())).is_err() {
@@ -632,10 +702,21 @@ async fn serve_dir_zip(path: &std::path::Path, label: &str) -> Response {
             }
             Err(e) => {
                 crate::logger::push_log("WARN", &format!("ZIP finish 出错: {e}"));
+                let _ = result_tx.send(Some(format!("ZIP 打包失败: {e}")));
             }
         }
         // tx drop 自动关闭流
     });
+
+    // 等待打包结果，若失败则返回错误页面（避免静默返回空响应）
+    if let Ok(Some(err_msg)) = result_rx.await {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            Html(templates::error_page(400, &err_msg)),
+        )
+            .into_response();
+    }
 
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
     let disposition = format!("attachment; filename*=UTF-8''{}.zip", url_encode(&dir_name));
@@ -647,7 +728,7 @@ async fn serve_dir_zip(path: &std::path::Path, label: &str) -> Response {
     );
     headers.insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&disposition).unwrap(),
+        HeaderValue::from_str(&disposition).unwrap_or_else(|_| HeaderValue::from_static("attachment")),
     );
 
     (StatusCode::OK, headers, body).into_response()
@@ -703,8 +784,7 @@ async fn collect_dir_streaming(
     token: &str,
 ) -> std::io::Result<()> {
     if depth > MAX_DIR_DEPTH {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
+        return Err(std::io::Error::other(
             format!("目录深度超过上限 {}", MAX_DIR_DEPTH),
         ));
     }
@@ -712,8 +792,7 @@ async fn collect_dir_streaming(
     let mut reader = tokio::fs::read_dir(dir).await?;
     while let Some(entry) = reader.next_entry().await? {
         if *count >= MAX_DIR_FILES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            return Err(std::io::Error::other(
                 format!("文件数超过上限 {}", MAX_DIR_FILES),
             ));
         }
@@ -761,6 +840,91 @@ fn escape_html(s: &str) -> String {
         }
     }
     out
+}
+
+/// CSRF 来源校验（S5）
+///
+/// 检查 `Origin` 或 `Referer` 头，若存在且 host 不属于本机（localhost / 局域网 IP），
+/// 则返回拒绝消息。浏览器跨站表单提交会携带攻击者站点的 Origin。
+/// 无 Origin/Referer 的请求（如 curl、桌面应用）不视为浏览器发起，放行。
+fn check_csrf_origin(headers: &HeaderMap) -> Option<String> {
+    let origin = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            headers
+                .get(axum::http::header::REFERER)
+                .and_then(|v| v.to_str().ok())
+        });
+
+    let Some(url) = origin else {
+        return None; // 无来源头，非浏览器发起，放行
+    };
+
+    let Some(origin_host) = extract_host(url) else {
+        return Some("跨站请求被拒绝（来源非法）".to_string());
+    };
+    let Some(request_host) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_host)
+    else {
+        return Some("跨站请求被拒绝（缺少 Host）".to_string());
+    };
+
+    if same_origin_host(&origin_host, &request_host) {
+        None
+    } else {
+        Some(format!(
+            "跨站请求被拒绝（来源: {}）",
+            escape_html(&origin_host)
+        ))
+    }
+}
+
+fn extract_host(raw: &str) -> Option<String> {
+    let host_port = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+        .unwrap_or(raw)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    if let Some(stripped) = host_port.strip_prefix('[') {
+        let end = stripped.find(']')?;
+        return Some(stripped[..end].to_ascii_lowercase());
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => {
+            Some(host.to_ascii_lowercase())
+        }
+        _ => Some(host_port.to_ascii_lowercase()),
+    }
+}
+
+fn same_origin_host(origin_host: &str, request_host: &str) -> bool {
+    canonical_host(origin_host) == canonical_host(request_host)
+}
+
+fn canonical_host(host: &str) -> String {
+    match host {
+        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" => "loopback".to_string(),
+        _ => host.to_ascii_lowercase(),
+    }
+}
+
+async fn drain_multipart_fields(multipart: &mut Multipart) {
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        drain_field_chunks(&mut field).await;
+    }
+}
+
+async fn drain_field_chunks(field: &mut axum::extract::multipart::Field<'_>) {
+    while let Ok(Some(_)) = field.chunk().await {}
 }
 
 /// 格式化文件大小为人类可读字符串
@@ -818,4 +982,38 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csrf_rejects_private_lan_origin() {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::HOST, HeaderValue::from_static("192.168.1.10"));
+        headers.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("http://192.168.1.23:8080/upload"),
+        );
+
+        let result = check_csrf_origin(&headers);
+        assert!(
+            result.is_some(),
+            "来自局域网其他主机的浏览器请求也应被视为跨站"
+        );
+    }
+
+    #[test]
+    fn csrf_allows_loopback_origin() {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        headers.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8080/upload"),
+        );
+
+        let result = check_csrf_origin(&headers);
+        assert!(result.is_none(), "本机回环来源应被允许");
+    }
 }

@@ -267,8 +267,7 @@ pub fn sync_one(
     progress_tx: Option<&Sender<SyncProgress>>,
     dry_run: bool,
 ) -> Result<SyncStats> {
-    let mut stats = SyncStats::default();
-    stats.dry_run = dry_run;
+    let mut stats = SyncStats { dry_run, ..Default::default() };
 
     // 版本化根目录（仅 config.versioning=true 时为 Some）
     let version_root = resolve_version_root(target, config);
@@ -522,17 +521,21 @@ pub fn sync_one(
     let effective_delete_orphans = variant.delete_orphans() || config.delete_orphans;
     if effective_delete_orphans && !cancelled {
         // 构建受保护目录列表：版本目录 + 同步数据库元数据目录
+        // 无论对应功能是否开启，只要目录存在就保护（M5），
+        // 避免用户关闭功能后旧元数据/版本被当作孤立文件删除。
         let mut protected: Vec<&Path> = Vec::new();
         if let Some(vr) = &version_root {
             protected.push(vr.as_path());
         }
-        let meta_dir = if config.detect_renames {
-            Some(crate::sync_db::SyncDb::meta_dir(target))
-        } else {
-            None
-        };
-        if let Some(md) = &meta_dir {
-            protected.push(md.as_path());
+        // 始终检查默认版本目录（用户可能曾开启 versioning 后关闭）
+        let default_version_dir = target.join(".autosync-versions");
+        if default_version_dir.exists() {
+            protected.push(default_version_dir.as_path());
+        }
+        // 始终检查同步数据库元数据目录（用户可能曾开启 detect_renames 后关闭）
+        let meta_dir = crate::sync_db::SyncDb::meta_dir(target);
+        if meta_dir.exists() {
+            protected.push(meta_dir.as_path());
         }
         delete_orphan_files(
             source,
@@ -683,7 +686,13 @@ fn cleanup_empty_dirs(dir: &Path, root: &Path, removed_dirs: &mut u64) {
         Err(_) => return,
     };
     for c in &children {
-        if c.is_dir() {
+        // 用 symlink_metadata 判断：不跟随 symlink，避免指向祖先目录的
+        // symlink 造成无限递归（栈溢出）或删除同步根外的目录（R1）。
+        // is_dir() 会跟随 symlink，此处必须用 symlink_metadata。
+        let is_real_dir = std::fs::symlink_metadata(c)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_real_dir {
             cleanup_empty_dirs(c, root, removed_dirs);
         }
     }
@@ -794,17 +803,28 @@ fn delete_orphan_files(
 ///
 /// 规则：目标不存在 → 复制；size 不同 → 复制；源 mtime 晚于目标 mtime → 复制；
 /// 否则跳过。
+///
+/// 安全性：使用 `symlink_metadata` 而非 `metadata`/`exists()`，不跟随符号链接（M4），
+/// 防止目标为符号链接时被 `File::create` 跟随写入到链接目标位置（路径穿越）。
 fn should_copy(source: &Path, target: &Path) -> Result<bool> {
-    if !target.exists() {
+    // 用 symlink_metadata 不跟随符号链接，目标为符号链接视为需要覆盖
+    let dst_link_meta = fs::symlink_metadata(target);
+    if dst_link_meta.is_err() {
+        // 目标不存在（或无法访问元数据）→ 需要复制
+        return Ok(true);
+    }
+    // 目标是符号链接 → 视为需要复制（后续 copy 前会移除链接，避免跟随）
+    if dst_link_meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
         return Ok(true);
     }
     // 断点续传：如果 .part 临时文件存在，说明上次复制中断，需要续传
-    let part_path = target.with_extension(PART_FILE_SUFFIX.trim_start_matches('.'));
+    let part_path = part_path_for(target);
     if part_path.exists() {
         return Ok(true);
     }
 
     let src_meta = fs::metadata(source).context("读取源文件元数据失败")?;
+    // 目标非符号链接，此时 metadata 安全
     let dst_meta = fs::metadata(target).context("读取目标文件元数据失败")?;
 
     // 大小不同则需要复制
@@ -817,6 +837,11 @@ fn should_copy(source: &Path, target: &Path) -> Result<bool> {
 
     // 源 mtime 晚于目标 mtime 则需要复制
     if src_mtime > dst_mtime {
+        return Ok(true);
+    }
+
+    // 目标时间戳不早于源时，仍需比对内容，避免目标被手工改坏但大小碰巧相同。
+    if compute_xxh3(source).ok() != compute_xxh3(target).ok() {
         return Ok(true);
     }
 
@@ -839,14 +864,36 @@ struct ResumeMeta {
 }
 
 /// 计算 .part 临时文件路径
+///
+/// 使用追加后缀（`name + ".part"`）而非 `with_extension("part")`，
+/// 后者会替换最后一个扩展名：对源文件名本身以 `.part` 结尾的文件，
+/// 临时路径会等于目标路径，导致复制后被 cleanup 误删（D2）。
+/// 追加后缀则无论源文件名如何都不会与目标路径冲突。
 fn part_path_for(dest: &Path) -> PathBuf {
-    dest.with_extension(PART_FILE_SUFFIX.trim_start_matches('.'))
+    append_suffix(dest, PART_FILE_SUFFIX)
 }
 
 /// 计算 .autosync_resume 元数据文件路径
+///
+/// 同样用追加后缀。旧实现 `part.with_extension("autosync_resume")` 对
+/// 源文件名以 `.autosync_resume` 结尾的文件会把元数据 JSON 写到目标文件上（D3）。
 fn resume_meta_path_for(dest: &Path) -> PathBuf {
-    let part = part_path_for(dest);
-    part.with_extension(RESUME_META_SUFFIX.trim_start_matches('.'))
+    append_suffix(dest, RESUME_META_SUFFIX)
+}
+
+/// 在文件名末尾追加后缀（保留完整原文件名 + 扩展名）
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let parent = path.parent();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    let mut new_name = file_name;
+    new_name.push(suffix);
+    match parent {
+        Some(p) => p.join(new_name),
+        None => PathBuf::from(new_name),
+    }
 }
 
 /// 保存断点续传元数据
@@ -895,7 +942,7 @@ fn calc_chunk_count(file_size: u64) -> u64 {
     if file_size < SYNC_CHUNK_THRESHOLD {
         return 0;
     }
-    (file_size + SYNC_CHUNK_SIZE - 1) / SYNC_CHUNK_SIZE
+    file_size.div_ceil(SYNC_CHUNK_SIZE)
 }
 
 /// 分块复制大文件，支持断点续传。
@@ -923,7 +970,15 @@ fn copy_file_chunked(src: &Path, dst: &Path) -> Result<()> {
     let (resume_offset, mut completed_chunks) = match load_resume_meta(dst) {
         Some(meta) if meta.src_size == src_size && meta.src_hash == src_hash => {
             let verified = verify_completed_chunks(&part_path, &meta);
-            (verified, meta.completed_chunks)
+            // 仅保留 verified 范围内的连续块索引，丢弃间隙后的越界索引。
+            // 否则 start_chunk=N 但 completed_chunks 仍含 >N 的项，
+            // 循环中会重复 push 已有索引，造成元数据膨胀且语义混乱（D5）。
+            let keep = (verified / SYNC_CHUNK_SIZE) as usize;
+            let mut chunks = meta.completed_chunks;
+            chunks.sort_unstable();
+            chunks.dedup();
+            chunks.retain(|&i| (i as usize) < keep);
+            (verified, chunks)
         }
         _ => (0u64, Vec::new()),
     };
@@ -979,27 +1034,27 @@ fn copy_file_chunked(src: &Path, dst: &Path) -> Result<()> {
         let chunk_offset = chunk_idx as u64 * SYNC_CHUNK_SIZE;
         let chunk_len = ((src_size - chunk_offset).min(SYNC_CHUNK_SIZE)) as usize;
 
-        let bytes_read = src_file
-            .read(&mut buf[..chunk_len])
-            .context("读取源文件分块失败")?;
-        if bytes_read == 0 {
-            break;
-        }
-
+        // 使用 read_exact 而非 read：read 可能返回短读（网络文件系统/FUSE），
+        // 短读会在 chunk_offset 处留下未写满的空洞但该 chunk 仍被标记完成，
+        // 导致最终哈希失败、复制必败。read_exact 保证读满 chunk_len 或报错。
         dst_file
             .seek(SeekFrom::Start(chunk_offset))
             .context("临时文件 seek 失败")?;
+        src_file
+            .read_exact(&mut buf[..chunk_len])
+            .context("读取源文件分块失败")?;
         dst_file
-            .write_all(&buf[..bytes_read])
+            .write_all(&buf[..chunk_len])
             .context("写入临时文件分块失败")?;
 
+        let bytes_read = chunk_len;
         processed = chunk_offset + bytes_read as u64;
 
         completed_chunks.push(chunk_idx as u64);
         meta_save_counter += 1;
 
         // 每完成 8 块保存一次续传元数据
-        if meta_save_counter % 8 == 0 {
+        if meta_save_counter.is_multiple_of(8) {
             dst_file.flush().context("刷新临时文件失败")?;
             save_resume_meta(
                 dst,
@@ -1065,6 +1120,11 @@ fn copy_file_chunked(src: &Path, dst: &Path) -> Result<()> {
 }
 
 /// 验证已完成的分块，返回已验证的字节偏移量
+///
+/// 仅信任从 chunk 0 开始**连续**的已完成块，遇到间隙即停止。
+/// 否则 completed_chunks=[0,1,3]（缺块 2）会把 verified_offset 推到 16MB，
+/// 跳过缺失的 chunk 2 直接从 chunk 4 复制，最终整体哈希校验失败、
+/// 中断前的已传进度被整体丢弃（D4）。
 fn verify_completed_chunks(part_path: &Path, meta: &ResumeMeta) -> u64 {
     if !part_path.exists() {
         return 0;
@@ -1074,10 +1134,20 @@ fn verify_completed_chunks(part_path: &Path, meta: &ResumeMeta) -> u64 {
         Err(_) => return 0,
     };
 
+    // 排序去重，避免元数据中乱序/重复索引导致连续性误判
+    let mut sorted: Vec<u64> = meta.completed_chunks.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
     let mut verified_offset: u64 = 0;
-    for &chunk_idx in &meta.completed_chunks {
+    for (expected_idx, &chunk_idx) in (0_u64..).zip(sorted.iter()) {
+        // 仅接受从 0 开始的连续块索引，遇到间隙立即停止
+        if chunk_idx != expected_idx {
+            break;
+        }
         let chunk_start = chunk_idx * SYNC_CHUNK_SIZE;
-        let chunk_len = (meta.src_size - chunk_start).min(SYNC_CHUNK_SIZE);
+        // 使用 saturating_sub 防止续传元数据被篡改时 u64 下溢（M1）
+        let chunk_len = meta.src_size.saturating_sub(chunk_start).min(SYNC_CHUNK_SIZE);
         let chunk_end = chunk_start + chunk_len;
         if chunk_end > file_size {
             break;
@@ -1358,6 +1428,17 @@ fn rename_detection_pass(
                     let _ = fs::create_dir_all(parent);
                 }
                 // rename 目标旧路径 → 新路径（同设备秒级）
+                // D4 修复：若 dest 已存在，先做版本化备份，避免 rename 直接覆盖丢失旧内容。
+                if dest.exists() {
+                    if let Some(vr) = resolve_version_root(target, config) {
+                        if let Err(e) = version_file(&vr, rel, &dest) {
+                            crate::logger::push_log(
+                                "WARN",
+                                &format!("rename 检测：版本化备份失败，将覆盖: {e}"),
+                            );
+                        }
+                    }
+                }
                 if fs::rename(&old_dest, &dest).is_ok() {
                     // 安全验证：rename 后验证目标 hash 与源一致，防止 hash 碰撞
                     if compute_xxh3(&dest).ok() == Some(hash) {
@@ -1366,7 +1447,17 @@ fn rename_detection_pass(
                         db.records.remove(&old_rel);
                     } else {
                         // hash 验证失败：回退 rename，走正常复制
-                        let _ = fs::rename(&dest, &old_dest);
+                        // D5 修复：回退失败不再静默吞掉--记录错误并删除错误位置的文件，
+                        // 避免后续 should_copy 因 dest 存在而跳过导致数据错误。
+                        if let Err(e) = fs::rename(&dest, &old_dest) {
+                            crate::logger::push_log(
+                                "WARN",
+                                &format!(
+                                    "rename 检测：hash 不匹配且回退 rename 失败({e})，删除错误位置的文件"
+                                ),
+                            );
+                            let _ = fs::remove_file(&dest);
+                        }
                         // 将 old_rel 放回候选列表（避免错误消费）
                         reverse.entry((hash, size)).or_default().push(old_rel);
                     }
@@ -1491,11 +1582,13 @@ fn process_one_file(
                         return out;
                     }
                 }
-                // 版本化：覆盖前保留旧版本（加锁保护并行安全）
-                if let Some(vr) = &ctx.version_root {
-                    if dest.exists() {
-                        let _guard = ctx.versioning_lock.lock().unwrap();
-                        if let Err(e) = version_file(vr, &task.rel, &dest) {
+                        // 版本化：覆盖前保留旧版本（加锁保护并行安全）
+                        // lock 失败（mutex poisoned）时跳过版本化而非 panic，
+                        // 避免一个 worker 崩溃后级联拖垮所有 worker（L2）
+                        if let Some(vr) = &ctx.version_root {
+                            if dest.exists() {
+                                let _guard = ctx.versioning_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Err(e) = version_file(vr, &task.rel, &dest) {
                             out.failed = 1;
                             out.failures
                                 .push((dest.clone(), format!("版本化失败: {e}")));
@@ -1533,12 +1626,15 @@ fn process_one_file(
                                     out.failed = 1;
                                     out.failures
                                         .push((dest.clone(), format!("哈希计算失败: {e}")));
+                                    // 哈希计算失败时无法确认复制完整性，
+                                    // Move 模式下不能删源（与 Ok(false) 分支保持一致）
+                                    return out;
                                 }
                             }
                         }
                         // 清理超量旧版本（加锁）
                         if let Some(vr) = &ctx.version_root {
-                            let _guard = ctx.versioning_lock.lock().unwrap();
+                            let _guard = ctx.versioning_lock.lock().unwrap_or_else(|e| e.into_inner());
                             prune_old_versions(vr, &task.rel, ctx.config.versioning_keep);
                         }
                     }
@@ -1609,6 +1705,14 @@ fn merge_outcome(stats: &mut SyncStats, outcome: FileOutcome) {
 /// 同时使用线程本地缓冲区（thread_local），避免百万文件场景下反复分配 1MB。
 pub(crate) fn copy_file_bypass_cache(src: &Path, dst: &Path) -> Result<()> {
     let mut src_file = fs::File::open(src).context("打开源文件失败")?;
+    // 防御符号链接：File::create 会跟随符号链接写入到链接目标位置，
+    // 若 dst 是符号链接则先移除链接本身（不跟随），避免路径穿越（M4）
+    if fs::symlink_metadata(dst)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_file(dst);
+    }
     let mut dst_file = fs::File::create(dst).context("创建目标文件失败")?;
 
     // macOS: 仅对目标文件设置 F_NOCACHE，源文件走 page cache 以利用预读加速。
@@ -1969,6 +2073,33 @@ mod tests {
         fs::write(&src, "x").unwrap();
         let dst = tmp.join("nonexistent.txt");
         assert!(should_copy(&src, &dst).unwrap());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// 回归：目标文件若被篡改为相同大小但 mtime 更新，也应重新复制以恢复与源一致
+    #[test]
+    fn should_copy_when_target_newer_but_same_size_content_differs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "autosync_same_size_diff_{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("src.txt");
+        let dst = tmp.join("dst.txt");
+        let older = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let newer = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+
+        write_with_mtime(&src, "AAAA", older);
+        write_with_mtime(&dst, "BBBB", newer);
+
+        assert!(
+            should_copy(&src, &dst).unwrap(),
+            "目标内容不同，即使大小相同且 mtime 更新，也应触发复制"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -2741,7 +2872,9 @@ mod tests {
         fs::write(src.join("big.bin"), &content).unwrap();
 
         // 模拟中断：手动创建 .part 文件（8MB = 2 个块）
-        let part_path = dst.join("big.part");
+        // 注意：.part 路径由 part_path_for 计算（追加后缀，保留原扩展名），
+        // 对 big.bin -> big.bin.part，而非 big.part
+        let part_path = part_path_for(&dst.join("big.bin"));
         fs::write(&part_path, &content[..8 * 1024 * 1024]).unwrap();
 
         // 创建续传元数据
@@ -2771,7 +2904,7 @@ mod tests {
 
         // 不应有残留的 .part 文件
         assert!(
-            !dst.join("big.part").exists(),
+            !part_path.exists(),
             "不应残留 .part 文件"
         );
 

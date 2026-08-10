@@ -30,7 +30,8 @@ const MAX_CHUNK_RETRIES: u32 = 3;
 /// 握手阶段读超时（秒）
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 传输阶段读超时（秒）：等待 Accept/ChunkAck/Done
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+// M11：从 120s 降至 15s，配合循环边界 cancel 检查，取消延迟从 2 分钟降到 15 秒
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 设置 TCP keepalive（公开接口，供 netbird 模块复用）
 /// 仅 unix 平台生效，Windows 为空操作
@@ -73,6 +74,7 @@ pub fn start_send(
     progress_tx: crossbeam_channel::Sender<TransferProgress>,
     result_tx: crossbeam_channel::Sender<TransferStats>,
     cancel: SyncCancel,
+    local_device_name: String,
 ) {
     // 预留副本，用于线程 spawn 失败时上报错误
     let err_target_name = target.name.clone();
@@ -102,7 +104,7 @@ pub fn start_send(
                 }
             };
             rt.block_on(async move {
-                let stats = run_send(target, files, &progress_tx, &cancel).await;
+                let stats = run_send(target, files, &progress_tx, &cancel, local_device_name).await;
                 let _ = result_tx.send(stats);
             });
         })
@@ -127,6 +129,7 @@ async fn run_send(
     files: Vec<PathBuf>,
     progress_tx: &crossbeam_channel::Sender<TransferProgress>,
     cancel: &SyncCancel,
+    local_device_name: String,
 ) -> TransferStats {
     let mut stats = TransferStats {
         direction: TransferDirection::Send,
@@ -177,8 +180,9 @@ async fn run_send(
     if let Err(e) = write_frame(
         &mut writer,
         &TransferMessage::Hello {
-            device_name: "self".to_string(),
+            device_name: local_device_name,
             protocol_version,
+            auth_token: Some(target.auth_token.clone()),
         },
     )
     .await
@@ -261,6 +265,7 @@ async fn run_send(
 }
 
 /// 发送单个文件，返回实际发送的字节数
+#[allow(clippy::too_many_arguments)]
 async fn send_one_file(
     reader: &mut tokio::net::tcp::OwnedReadHalf,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
@@ -298,6 +303,15 @@ async fn send_one_file(
     let accept = read_frame_timeout(reader, TRANSFER_TIMEOUT).await?;
     let resume_offset = match accept {
         TransferMessage::Accept { offset } => offset,
+        // M8：接收方可能在空间不足/校验失败时直接返回 Done 而非 Accept，
+        // 此时应提取 Done 中的错误信息，而非报误导性的"期望 Accept 信令"
+        TransferMessage::Done { success: false, msg, .. } => {
+            return Err(TransferError::Protocol(if msg.is_empty() {
+                "接收方拒绝传输（未发送 Accept）".to_string()
+            } else {
+                msg
+            }));
+        }
         _ => return Err(TransferError::Protocol("期望 Accept 信令".to_string())),
     };
 
@@ -351,6 +365,7 @@ async fn send_one_file(
 }
 
 /// 分块模式发送文件：逐块读取 → 发送 Chunk 信令 + 原始字节 → 等待 ChunkAck
+#[allow(clippy::too_many_arguments)]
 async fn send_file_chunked(
     reader: &mut tokio::net::tcp::OwnedReadHalf,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
@@ -365,9 +380,10 @@ async fn send_file_chunked(
     let start_chunk = (resume_offset / CHUNK_SIZE) as usize;
     // H4: seek 到块对齐位置 start_chunk * CHUNK_SIZE，而非 resume_offset
     // resume_offset 可能非块对齐，若直接 seek 会导致发送的数据与接收方期望的分块哈希不匹配
+    // M8: 溢出时返回错误而非静默 seek 到 EOF（会导致空传输被误报成功）
     let seek_pos = (start_chunk as u64)
         .checked_mul(CHUNK_SIZE)
-        .unwrap_or(meta.size);
+        .ok_or_else(|| TransferError::Protocol(format!("seek 位置计算溢出: {} * {}", start_chunk, CHUNK_SIZE)))?;
     let mut file = tokio::fs::File::open(path).await?;
     file.seek(std::io::SeekFrom::Start(seek_pos)).await?;
 
@@ -495,6 +511,7 @@ async fn send_file_chunked(
 }
 
 /// 整文件流式发送（小文件或 v1 对端回退模式）
+#[allow(clippy::too_many_arguments)]
 async fn send_file_stream(
     reader: &mut tokio::net::tcp::OwnedReadHalf,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,

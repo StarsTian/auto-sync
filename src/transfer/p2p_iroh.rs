@@ -44,13 +44,15 @@ const MAX_CHUNK_RETRIES: u32 = 3;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 传输阶段读超时（秒）：等待 Accept/ChunkAck/Done/Chunk
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+// M11：从 120s 降至 15s，配合循环边界 cancel 检查，取消延迟从 2 分钟降到 15 秒
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 数据读取超时（秒）：单次 read_exact 最长等待，防止慢速发送方 DoS
 const READ_DATA_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// iroh 设备信息（用于设备列表显示）
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct IrohDevice {
     /// 设备名
     pub name: String,
@@ -255,6 +257,7 @@ async fn handle_iroh_connection(
         TransferMessage::Hello {
             device_name,
             protocol_version,
+            auth_token: _,
         } => (device_name, protocol_version),
         _ => return Err(TransferError::Protocol("期望 Hello 信令".to_string())),
     };
@@ -385,6 +388,7 @@ pub fn start_iroh_send(
     progress_tx: crossbeam_channel::Sender<TransferProgress>,
     result_tx: crossbeam_channel::Sender<TransferStats>,
     cancel: SyncCancel,
+    local_device_name: String,
 ) {
     // 预留副本，用于线程 spawn 失败时上报错误
     let err_target_name = target_name.clone();
@@ -420,6 +424,7 @@ pub fn start_iroh_send(
                     files,
                     &progress_tx,
                     &cancel,
+                    local_device_name,
                 )
                 .await;
                 let _ = result_tx.send(stats);
@@ -448,6 +453,7 @@ async fn run_iroh_send(
     files: Vec<PathBuf>,
     progress_tx: &crossbeam_channel::Sender<TransferProgress>,
     cancel: &SyncCancel,
+    local_device_name: String,
 ) -> TransferStats {
     let mut stats = TransferStats {
         direction: TransferDirection::Send,
@@ -533,8 +539,9 @@ async fn run_iroh_send(
         if let Err(e) = write_frame(
             &mut writer,
             &TransferMessage::Hello {
-                device_name: "self".to_string(),
+                device_name: local_device_name,
                 protocol_version,
+                auth_token: None,
             },
         )
         .await
@@ -621,6 +628,7 @@ async fn run_iroh_send(
 }
 
 /// 发送单个文件（通过 QUIC 流）
+#[allow(clippy::too_many_arguments)]
 async fn send_one_file(
     reader: &mut iroh::endpoint::RecvStream,
     writer: &mut iroh::endpoint::SendStream,
@@ -699,6 +707,7 @@ async fn send_one_file(
 }
 
 /// 分块模式发送文件
+#[allow(clippy::too_many_arguments)]
 async fn send_file_chunked(
     reader: &mut iroh::endpoint::RecvStream,
     writer: &mut iroh::endpoint::SendStream,
@@ -714,7 +723,7 @@ async fn send_file_chunked(
     // H4: seek 到块对齐位置 start_chunk * CHUNK_SIZE，而非 resume_offset
     let seek_pos = (start_chunk as u64)
         .checked_mul(CHUNK_SIZE)
-        .unwrap_or(meta.size);
+        .ok_or_else(|| TransferError::Protocol(format!("seek 位置计算溢出: {} * {}", start_chunk, CHUNK_SIZE)))?;
     let mut file = tokio::fs::File::open(path).await?;
     if seek_pos > 0 {
         file.seek(std::io::SeekFrom::Start(seek_pos)).await?;
@@ -840,6 +849,7 @@ async fn send_file_chunked(
 }
 
 /// 整文件流式发送（小文件）
+#[allow(clippy::too_many_arguments)]
 async fn send_file_stream(
     reader: &mut iroh::endpoint::RecvStream,
     writer: &mut iroh::endpoint::SendStream,
@@ -919,11 +929,11 @@ async fn receive_file_chunked(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "received".to_string());
     let dest = resolve_conflict(save_dir, &safe_name);
-    let tmp_path = dest.with_extension("part");
+    let tmp_path = super::server::part_path_for(&dest);
 
     // H5: 校验 chunk_count 与 size 的一致性，防止恶意 chunk_count 导致 index*CHUNK_SIZE 溢出
     if meta.chunk_count != 0 {
-        let max_chunks = meta.size / CHUNK_SIZE + (if meta.size % CHUNK_SIZE != 0 { 1 } else { 0 });
+        let max_chunks = meta.size / CHUNK_SIZE + (if !meta.size.is_multiple_of(CHUNK_SIZE) { 1 } else { 0 });
         if meta.chunk_count > max_chunks {
             return Err(TransferError::Protocol(format!(
                 "chunk_count {} 与 size {} 不匹配（最大应为 {}）",
@@ -951,7 +961,12 @@ async fn receive_file_chunked(
     )
     .await?;
 
-    let start_chunk = (resume_offset / CHUNK_SIZE) as u64;
+    let start_chunk = resume_offset / CHUNK_SIZE;
+
+    // R3: 限制丢弃分块数量，防止恶意对端无限发送 index<start_chunk 的分块（M7）
+    let mut discarded_count: u32 = 0;
+    const MAX_DISCARDED_CHUNKS: u32 = 1024;
+
     let file = if resume_offset > 0 && tmp_path.exists() {
         tokio::fs::OpenOptions::new()
             .read(true)
@@ -1000,6 +1015,12 @@ async fn receive_file_chunked(
                     "连接断开（已保存进度，可续传）".to_string(),
                 ));
             }
+            Err(TransferError::Timeout) => {
+                super::server::save_resume_meta_pub(&tmp_path, meta, &completed_chunks);
+                return Err(TransferError::Protocol(
+                    "读取帧超时（已保存进度，可续传）".to_string(),
+                ));
+            }
             Err(e) => {
                 super::server::save_resume_meta_pub(&tmp_path, meta, &completed_chunks);
                 return Err(e);
@@ -1021,6 +1042,19 @@ async fn receive_file_chunked(
                     )));
                 }
                 if index < start_chunk {
+                    // R3: 限制丢弃分块总数，防止恶意对端无限发送已接收分块造成 DoS（M7）
+                    discarded_count += 1;
+                    if discarded_count > MAX_DISCARDED_CHUNKS {
+                        super::server::save_resume_meta_pub(
+                            &tmp_path,
+                            meta,
+                            &completed_chunks,
+                        );
+                        return Err(TransferError::Protocol(format!(
+                            "丢弃分块数超过上限 {}，疑似恶意行为",
+                            MAX_DISCARDED_CHUNKS
+                        )));
+                    }
                     let mut discard_buf = vec![0u8; size as usize];
                     // H2+H3: discard read_exact 增加超时与错误处理；错误时保存续传进度
                     match tokio::time::timeout(
@@ -1120,7 +1154,7 @@ async fn receive_file_chunked(
                         writer_file.flush().await?;
                         completed_chunks.push(index);
                         processed += chunk_data.len() as u64;
-                        if completed_chunks.len() % 8 == 0 || index == meta.chunk_count - 1 {
+                        if completed_chunks.len().is_multiple_of(8) || index == meta.chunk_count - 1 {
                             super::server::save_resume_meta_pub(&tmp_path, meta, &completed_chunks);
                         }
                     }
@@ -1209,7 +1243,7 @@ async fn receive_file_stream(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "received".to_string());
     let dest = resolve_conflict(save_dir, &safe_name);
-    let tmp_path = dest.with_extension("part");
+    let tmp_path = super::server::part_path_for(&dest);
 
     if let Ok(avail) = super::server::available_space(save_dir) {
         if avail < meta.size {

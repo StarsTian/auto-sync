@@ -28,6 +28,7 @@ const PUSH_THROTTLE: Duration = Duration::from_millis(500);
 
 /// 发现的设备
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct DiscoveredDevice {
     /// 设备名（TXT 记录 device_name）
     pub name: String,
@@ -37,6 +38,8 @@ pub struct DiscoveredDevice {
     pub port: u16,
     /// 协议版本
     pub protocol_version: u16,
+    /// 接收方握手令牌
+    pub auth_token: String,
 }
 
 /// 发现句柄：主线程持有，drop 时停止发现
@@ -70,6 +73,7 @@ impl Drop for DiscoveryHandle {
 pub fn start(
     device_name: &str,
     port: u16,
+    auth_token: &str,
     update_tx: crossbeam_channel::Sender<Vec<DiscoveredDevice>>,
 ) -> Result<DiscoveryHandle> {
     let daemon = ServiceDaemon::new().map_err(|e| TransferError::Mdns(e.to_string()))?;
@@ -81,6 +85,7 @@ pub fn start(
         "protocol_version".to_string(),
         PROTOCOL_VERSION.to_string(),
     );
+    txt.insert("auth_token".to_string(), auth_token.to_string());
     // my_name 用设备名的合法化形式（mDNS 实例名不能含点）
     let instance = sanitize_instance_name(device_name);
     let service_info = ServiceInfo::new(SERVICE_TYPE, &instance, "autosync-host", "", port, txt)
@@ -126,17 +131,19 @@ pub fn start(
                                 .get_property_val_str("protocol_version")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0);
+                            let auth_token = info
+                                .get_property_val_str("auth_token")
+                                .map(|s| s.to_string())
+                                .unwrap_or_default();
                             // 取首个非回环 IPv4 地址（过滤 127.0.0.1 等回环地址，避免发现自己）
                             let address = info
                                 .get_addresses()
                                 .iter()
                                 .find_map(|a| match a {
-                                    std::net::IpAddr::V4(v4) => {
-                                        if v4.is_loopback() { None } else { Some(v4.to_string()) }
+                                    std::net::IpAddr::V4(v4) if !v4.is_loopback() => {
+                                        Some(v4.to_string())
                                     }
-                                    std::net::IpAddr::V6(v6) => {
-                                        if v6.is_loopback() { None } else { None }
-                                    }
+                                    _ => None,
                                 })
                                 .unwrap_or_default();
                             if address.is_empty() {
@@ -153,15 +160,15 @@ pub fn start(
                                     address,
                                     port: info.get_port(),
                                     protocol_version,
+                                    auth_token,
                                 },
                             );
                             dirty = true;
                         }
-                        ServiceEvent::ServiceRemoved(_, fullname) => {
-                            if devices.remove(&fullname).is_some() {
+                        ServiceEvent::ServiceRemoved(_, fullname)
+                            if devices.remove(&fullname).is_some() => {
                                 dirty = true;
                             }
-                        }
                         _ => {}
                     },
                     Err(flume::RecvTimeoutError::Timeout) => {

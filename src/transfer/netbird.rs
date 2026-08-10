@@ -40,7 +40,8 @@ const MAX_CHUNK_RETRIES: u32 = 3;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 传输阶段读超时（秒）：等待 Accept/ChunkAck/Done
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+// M11：从 120s 降至 15s，配合循环边界 cancel 检查，取消延迟从 2 分钟降到 15 秒
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// NetBird 设备信息（用户手动输入）
 #[derive(Debug, Clone)]
@@ -51,6 +52,8 @@ pub struct NetbirdDevice {
     pub overlay_ip: String,
     /// TCP 端口
     pub port: u16,
+    /// 接收方握手令牌
+    pub auth_token: String,
 }
 
 /// 启动 NetBird 模式发送：通过 overlay IP 连接对端
@@ -62,6 +65,7 @@ pub fn start_netbird_send(
     progress_tx: crossbeam_channel::Sender<TransferProgress>,
     result_tx: crossbeam_channel::Sender<TransferStats>,
     cancel: SyncCancel,
+    local_device_name: String,
 ) {
     // 预留副本，用于线程 spawn 失败时上报错误
     let err_target_name = target.name.clone();
@@ -91,7 +95,7 @@ pub fn start_netbird_send(
                 }
             };
             rt.block_on(async move {
-                let stats = run_netbird_send(target, files, &progress_tx, &cancel).await;
+                let stats = run_netbird_send(target, files, &progress_tx, &cancel, local_device_name).await;
                 let _ = result_tx.send(stats);
             });
         })
@@ -117,6 +121,7 @@ async fn run_netbird_send(
     files: Vec<PathBuf>,
     progress_tx: &crossbeam_channel::Sender<TransferProgress>,
     cancel: &SyncCancel,
+    local_device_name: String,
 ) -> TransferStats {
     let mut stats = TransferStats {
         direction: TransferDirection::Send,
@@ -129,18 +134,16 @@ async fn run_netbird_send(
 
     // 校验 overlay IP 是否在 NetBird 地址段 100.64.0.0/10（100.64.0.0 - 100.127.255.255）
     // 防止用户误输入公网 IP 导致明文传输
-    if let Ok(ip) = target.overlay_ip.parse::<std::net::IpAddr>() {
-        if let std::net::IpAddr::V4(v4) = ip {
-            let octets = v4.octets();
-            if !(octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127) {
-                crate::logger::push_log(
-                    "WARN",
-                    &format!(
-                        "IP {} 不在 NetBird overlay 地址段(100.64.0.0/10)，数据可能未经加密传输",
-                        target.overlay_ip
-                    ),
-                );
-            }
+    if let Ok(std::net::IpAddr::V4(v4)) = target.overlay_ip.parse::<std::net::IpAddr>() {
+        let octets = v4.octets();
+        if !(octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127) {
+            crate::logger::push_log(
+                "WARN",
+                &format!(
+                    "IP {} 不在 NetBird overlay 地址段(100.64.0.0/10)，数据可能未经加密传输",
+                    target.overlay_ip
+                ),
+            );
         }
     }
 
@@ -188,8 +191,9 @@ async fn run_netbird_send(
     if let Err(e) = write_frame(
         &mut writer,
         &TransferMessage::Hello {
-            device_name: "self".to_string(),
+            device_name: local_device_name,
             protocol_version,
+            auth_token: Some(target.auth_token.clone()),
         },
     )
     .await
@@ -264,6 +268,7 @@ async fn run_netbird_send(
 }
 
 /// 发送单个文件
+#[allow(clippy::too_many_arguments)]
 async fn send_one_file(
     reader: &mut tokio::net::tcp::OwnedReadHalf,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
@@ -326,6 +331,7 @@ async fn send_one_file(
 }
 
 /// 分块模式发送文件
+#[allow(clippy::too_many_arguments)]
 async fn send_file_chunked(
     reader: &mut tokio::net::tcp::OwnedReadHalf,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
@@ -341,7 +347,7 @@ async fn send_file_chunked(
     // H4: seek 到块对齐位置 start_chunk * CHUNK_SIZE，而非 resume_offset
     let seek_pos = (start_chunk as u64)
         .checked_mul(CHUNK_SIZE)
-        .unwrap_or(meta.size);
+        .ok_or_else(|| TransferError::Protocol(format!("seek 位置计算溢出: {} * {}", start_chunk, CHUNK_SIZE)))?;
     let mut file = tokio::fs::File::open(path).await?;
     file.seek(std::io::SeekFrom::Start(seek_pos)).await?;
 
@@ -459,6 +465,7 @@ async fn send_file_chunked(
 }
 
 /// 整文件流式发送（小文件）
+#[allow(clippy::too_many_arguments)]
 async fn send_file_stream(
     reader: &mut tokio::net::tcp::OwnedReadHalf,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,

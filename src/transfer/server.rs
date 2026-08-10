@@ -29,7 +29,8 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 /// 握手阶段读超时（秒）
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 传输阶段读超时（秒）：等待下一个信令（FileMeta/Bye/ChunkAck/Done）
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+// M11：从 120s 降至 15s，配合循环边界 cancel 检查，取消延迟从 2 分钟降到 15 秒
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(15);
 /// 数据读取超时（秒）：单次 read_exact 最长等待，防止慢速发送方 DoS
 const READ_DATA_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -89,6 +90,7 @@ pub fn start_server(
     progress_tx: crossbeam_channel::Sender<TransferProgress>,
     result_tx: crossbeam_channel::Sender<TransferStats>,
     cancel: SyncCancel,
+    auth_token: String,
 ) -> Result<(u16, ServerHandle)> {
     std::fs::create_dir_all(&save_dir).map_err(|e| {
         TransferError::Protocol(format!("创建接收目录失败: {}: {e}", save_dir.display()))
@@ -101,6 +103,7 @@ pub fn start_server(
     let progress_tx = Arc::new(progress_tx);
     let result_tx = Arc::new(result_tx);
     let cancel = Arc::new(cancel);
+    let auth_token = Arc::new(auth_token);
 
     let handle = thread::Builder::new()
         .name("transfer-server".to_string())
@@ -181,10 +184,17 @@ pub fn start_server(
                             let progress_tx = progress_tx.clone();
                             let result_tx = result_tx.clone();
                             let cancel = cancel.clone();
+                            let auth_token = auth_token.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 if let Err(e) = handle_connection(
-                                    stream, peer.to_string(), save_dir, progress_tx, result_tx, cancel,
+                                    stream,
+                                    peer.to_string(),
+                                    save_dir,
+                                    progress_tx,
+                                    result_tx,
+                                    cancel,
+                                    auth_token,
                                 ).await {
                                     crate::logger::push_log("ERROR", &format!("接收连接处理失败: {e}"));
                                 }
@@ -217,15 +227,17 @@ async fn handle_connection(
     progress_tx: Arc<crossbeam_channel::Sender<TransferProgress>>,
     result_tx: Arc<crossbeam_channel::Sender<TransferStats>>,
     cancel: Arc<SyncCancel>,
+    auth_token: Arc<String>,
 ) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
 
     let hello = read_frame_timeout(&mut reader, HANDSHAKE_TIMEOUT).await?;
-    let (peer_device, peer_version) = match hello {
+    let (peer_device, peer_version, peer_auth_token) = match hello {
         TransferMessage::Hello {
             device_name,
             protocol_version,
-        } => (device_name, protocol_version),
+            auth_token,
+        } => (device_name, protocol_version, auth_token),
         _ => return Err(TransferError::Protocol("期望 Hello 信令".to_string())),
     };
     // 安全提示：无连接认证（任意客户端可连接）；协议版本严格相等校验，无向后兼容。
@@ -246,6 +258,19 @@ async fn handle_connection(
         )
         .await;
         return Err(TransferError::Protocol(msg));
+    }
+    if peer_auth_token.as_deref() != Some(auth_token.as_str()) {
+        let _ = write_frame(
+            &mut writer,
+            &TransferMessage::Ready {
+                accept: false,
+                save_dir: String::new(),
+                device_name: String::new(),
+                protocol_version: super::discovery::PROTOCOL_VERSION,
+            },
+        )
+        .await;
+        return Err(TransferError::Rejected("握手令牌无效".to_string()));
     }
     write_frame(
         &mut writer,
@@ -372,7 +397,7 @@ fn compute_resume_offset(save_dir: &std::path::Path, meta: &FileMeta) -> u64 {
 
     if meta.chunk_count == 0 {
         let dest = resolve_conflict(save_dir, &safe_name);
-        let tmp_path = dest.with_extension("part");
+        let tmp_path = part_path_for(&dest);
         if tmp_path.exists() {
             if let Ok(file_size) = std::fs::metadata(&tmp_path).map(|m| m.len()) {
                 if file_size <= meta.size {
@@ -384,7 +409,7 @@ fn compute_resume_offset(save_dir: &std::path::Path, meta: &FileMeta) -> u64 {
     }
 
     let dest = resolve_conflict(save_dir, &safe_name);
-    let tmp_path = dest.with_extension("part");
+    let tmp_path = part_path_for(&dest);
     let meta_path = tmp_path.with_extension(RESUME_META_SUFFIX.trim_start_matches('.'));
 
     if !tmp_path.exists() || !meta_path.exists() {
@@ -421,12 +446,15 @@ fn compute_resume_offset(save_dir: &std::path::Path, meta: &FileMeta) -> u64 {
     // 依赖最终整文件哈希校验兜底。
     // 要求 completed_chunks 从 0 开始连续，遇到间隙时停止，防止跳块导致数据空洞。
     let mut verified_offset: u64 = 0;
-    let mut expected_idx: u64 = 0;
-    for &chunk_idx in &completed_chunks {
+    for (expected_idx, &chunk_idx) in (0_u64..).zip(completed_chunks.iter()) {
         if chunk_idx != expected_idx {
             break; // 遇到间隙，停止
         }
-        let chunk_start = chunk_idx * CHUNK_SIZE;
+        // M5: 使用 checked_mul 防止大 chunk_idx 溢出导致错误的 chunk_start
+        let chunk_start = match chunk_idx.checked_mul(CHUNK_SIZE) {
+            Some(v) => v,
+            None => break,
+        };
         // G7: 使用 saturating_sub 防止 chunk_start >= meta.size 时整型下溢
         let chunk_len = meta.size.saturating_sub(chunk_start).min(CHUNK_SIZE);
         let chunk_end = chunk_start + chunk_len;
@@ -434,7 +462,6 @@ fn compute_resume_offset(save_dir: &std::path::Path, meta: &FileMeta) -> u64 {
             break;
         }
         verified_offset = chunk_end;
-        expected_idx += 1;
     }
 
     verified_offset
@@ -481,11 +508,11 @@ async fn receive_file_chunked(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "received".to_string());
     let dest = resolve_conflict(save_dir, &safe_name);
-    let tmp_path = dest.with_extension("part");
+    let tmp_path = part_path_for(&dest);
 
     // H5: 校验 chunk_count 与 size 的一致性，防止恶意 chunk_count 导致 index*CHUNK_SIZE 溢出
     if meta.chunk_count != 0 {
-        let max_chunks = meta.size / CHUNK_SIZE + (if meta.size % CHUNK_SIZE != 0 { 1 } else { 0 });
+        let max_chunks = meta.size / CHUNK_SIZE + (if !meta.size.is_multiple_of(CHUNK_SIZE) { 1 } else { 0 });
         if meta.chunk_count > max_chunks {
             return Err(TransferError::Protocol(format!(
                 "chunk_count {} 与 size {} 不匹配（最大应为 {}）",
@@ -545,7 +572,12 @@ async fn receive_file_chunked(
         Vec::new()
     };
 
-    let start_chunk = (resume_offset / CHUNK_SIZE) as u64;
+    let start_chunk = resume_offset / CHUNK_SIZE;
+
+    // R3: 限制丢弃分块数量，防止恶意对端无限发送 index<start_chunk 的分块
+    // 造成持续分配+丢弃 4MB 缓冲的内存抖动 DoS。
+    let mut discarded_count: u32 = 0;
+    const MAX_DISCARDED_CHUNKS: u32 = 1024;
 
     let file = if resume_offset > 0 && tmp_path.exists() {
         tokio::fs::OpenOptions::new()
@@ -611,6 +643,15 @@ async fn receive_file_chunked(
                     )));
                 }
                 if index < start_chunk {
+                    // R3: 限制丢弃分块总数，防止恶意对端无限发送已接收分块造成 DoS
+                    discarded_count += 1;
+                    if discarded_count > MAX_DISCARDED_CHUNKS {
+                        save_resume_meta(&tmp_path, meta, &completed_chunks);
+                        return Err(TransferError::Protocol(format!(
+                            "丢弃分块数超过上限 {}，疑似恶意行为",
+                            MAX_DISCARDED_CHUNKS
+                        )));
+                    }
                     let mut discard_buf = vec![0u8; size as usize];
                     // H3: discard read_exact 增加超时；G17: 错误时保存续传进度
                     match tokio::time::timeout(
@@ -711,7 +752,7 @@ async fn receive_file_chunked(
                         completed_chunks.push(index);
                         processed += chunk_data.len() as u64;
 
-                        if completed_chunks.len() % 8 == 0 || index == meta.chunk_count - 1 {
+                        if completed_chunks.len().is_multiple_of(8) || index == meta.chunk_count - 1 {
                             save_resume_meta(&tmp_path, meta, &completed_chunks);
                         }
                     }
@@ -806,7 +847,7 @@ async fn receive_file_stream(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "received".to_string());
     let dest = resolve_conflict(save_dir, &safe_name);
-    let tmp_path = dest.with_extension("part");
+    let tmp_path = part_path_for(&dest);
 
     if let Ok(avail) = available_space(save_dir) {
         if avail < meta.size {
@@ -916,9 +957,39 @@ async fn receive_file_stream(
     Ok(())
 }
 
+/// 计算临时 .part 文件路径（追加后缀而非替换扩展名）
+///
+/// 旧实现 `dest.with_extension("part")` 会替换最后一个扩展名，
+/// 对源文件名本身以 `.part` 结尾的文件，临时路径 == 目标路径，
+/// 导致 rename 空操作或被误删。追加后缀则无此冲突（与 sync_engine 保持一致）。
+pub fn part_path_for(dest: &std::path::Path) -> PathBuf {
+    let parent = dest.parent();
+    let mut name = dest
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".part");
+    match parent {
+        Some(p) => p.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
 fn resolve_conflict_impl(save_dir: &std::path::Path, name: &str) -> PathBuf {
     let direct = save_dir.join(name);
-    if !direct.exists() && !direct.with_extension("part").exists() {
+    let direct_part = part_path_for(&direct);
+    // 续传场景：.part 已存在（非空，上次传输残留），直接返回 direct 走续传逻辑
+    if !direct.exists() && direct_part.exists() {
+        return direct;
+    }
+    // 全新文件：用 create_new 原子占位 .part，防止并发 TOCTOU（M10）
+    if !direct.exists()
+        && std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&direct_part)
+            .is_ok()
+    {
         return direct;
     }
     let path = std::path::Path::new(name);
@@ -933,7 +1004,17 @@ fn resolve_conflict_impl(save_dir: &std::path::Path, name: &str) -> PathBuf {
     for i in 1..1000 {
         let candidate = format!("{} ({}){}", stem, i, ext);
         let p = save_dir.join(&candidate);
-        if !p.exists() && !p.with_extension("part").exists() {
+        let p_part = part_path_for(&p);
+        if !p.exists() && p_part.exists() {
+            return p;
+        }
+        if !p.exists()
+            && std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&p_part)
+                .is_ok()
+        {
             return p;
         }
     }
@@ -961,4 +1042,61 @@ pub fn available_space(path: &std::path::Path) -> std::io::Result<u64> {
 #[cfg(not(unix))]
 pub fn available_space(_path: &std::path::Path) -> std::io::Result<u64> {
     Ok(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transfer::protocol::{read_frame_timeout, write_frame, TransferMessage};
+    use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn test_handshake_rejects_missing_or_invalid_auth_token() {
+        let save_dir = std::env::temp_dir().join(format!(
+            "autosync_transfer_auth_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&save_dir).unwrap();
+
+        let (progress_tx, _progress_rx) = crossbeam_channel::bounded(1);
+        let (result_tx, _result_rx) = crossbeam_channel::bounded(1);
+        let cancel = SyncCancel::new();
+        let (port, mut handle) = start_server(
+            save_dir.clone(),
+            progress_tx,
+            result_tx,
+            cancel,
+            "secret-token".to_string(),
+        )
+        .unwrap();
+
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (mut reader, mut writer) = stream.into_split();
+        write_frame(
+            &mut writer,
+            &TransferMessage::Hello {
+                device_name: "attacker".to_string(),
+                protocol_version: super::super::discovery::PROTOCOL_VERSION,
+                auth_token: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let ready = read_frame_timeout(&mut reader, Duration::from_secs(2))
+            .await
+            .unwrap();
+        match ready {
+            TransferMessage::Ready { accept, .. } => {
+                assert!(!accept, "缺少握手令牌的连接应被拒绝");
+            }
+            other => panic!("期望 Ready，实际: {:?}", other),
+        }
+
+        handle.stop();
+        let _ = std::fs::remove_dir_all(&save_dir);
+    }
 }

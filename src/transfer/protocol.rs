@@ -45,6 +45,8 @@ pub enum TransferMessage {
     Hello {
         device_name: String,
         protocol_version: u16,
+        #[serde(default)]
+        auth_token: Option<String>,
     },
     /// 接收方 → 发送方：握手应答，告知是否接受与保存目录
     /// protocol_version 用于发送方判断对端支持的协议特性（如分块模式）
@@ -120,6 +122,7 @@ impl FileMeta {
 
 /// 传输统计：发送/接收任务结束后通过 channel 回传主线程
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct TransferStats {
     pub direction: TransferDirection,
     pub files_sent: u64,
@@ -248,6 +251,7 @@ mod tests {
             TransferMessage::Hello {
                 device_name: "A".into(),
                 protocol_version: 1,
+                auth_token: Some("secret".into()),
             },
             TransferMessage::Ready {
                 accept: true,
@@ -294,6 +298,7 @@ mod tests {
         let msg = TransferMessage::Hello {
             device_name: "tester".into(),
             protocol_version: 2,
+            auth_token: Some("secret".into()),
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &msg).await.unwrap();
