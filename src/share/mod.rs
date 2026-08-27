@@ -18,6 +18,5 @@ pub mod server;
 pub mod store;
 pub mod templates;
 
-pub use error::ShareError;
 pub use server::{start_share_server, ShareStopTx};
-pub use store::{ShareExpirePreset, ShareKind, ShareManager, ShareRecord, MAX_SHARES};
+pub use store::{ShareExpirePreset, ShareKind, ShareManager, ShareRecord};

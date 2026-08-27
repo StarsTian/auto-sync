@@ -1,6 +1,6 @@
 [package]
 name = "auto-sync"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 
 [[bin]]
@@ -68,6 +68,7 @@ scrap = { path = "vendor/scrap" }
 name = "AutoSync"
 identifier = "com.autosync.app"
 icon = ["assets/icon.icns"]
-version = "0.4.0"
+version = "0.4.1"
 copyright = "Copyright © 2026 AutoSync"
 category = "public.app-category.utilities"
+info_plist = "assets/Info.plist"

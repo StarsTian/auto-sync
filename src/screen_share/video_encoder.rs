@@ -15,6 +15,7 @@ use super::error::{Result, ScreenShareError};
 
 /// 编码后的视频帧
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct EncodedFrame {
     /// VP8 压缩数据
     pub data: Vec<u8>,
@@ -41,6 +42,8 @@ pub struct Vp8Encoder {
     keyframe_interval: u64,
     /// 最大关键帧间隔（帧数），如 300 帧 = 10 秒@30fps
     max_keyframe_interval: u64,
+    /// 复用的 I420 缓冲区（每帧 3.1MB@1080p），避免 per-frame 分配
+    i420_buf: Vec<u8>,
 }
 
 impl Vp8Encoder {
@@ -75,8 +78,12 @@ impl Vp8Encoder {
             config,
             pending_keyframe: false,
             keyframe_interval: 0,
-            // 300 帧 ≈ 10 秒@30fps，作为定时关键帧的最大间隔
-            max_keyframe_interval: 300,
+            // 900 帧 ≈ 30 秒@30fps，作为定时关键帧的最大间隔。
+            // vpx-encode 0.6 不暴露 force_keyframe API，重建编码器会丢失码率控制状态，
+            // 定时关键帧间隔过长会导致长时间无关键帧（新观众无法解码），
+            // 过短会周期性码率暴冲。30 秒是折中值（H2 缓解）。
+            max_keyframe_interval: 900,
+            i420_buf: vec![0u8; width * height * 3 / 2],
         })
     }
 
@@ -89,7 +96,7 @@ impl Vp8Encoder {
         // - pending_keyframe：由 force_keyframe() 触发（PLI 请求）
         // - frame_count > 0 且达到 max_keyframe_interval：定时关键帧，避免长时间无关键帧
         let need_keyframe = self.pending_keyframe
-            || (self.frame_count > 0 && self.frame_count % self.max_keyframe_interval == 0);
+            || (self.frame_count > 0 && self.frame_count.is_multiple_of(self.max_keyframe_interval));
 
         if need_keyframe {
             // vpx-encode 0.6 不暴露 codec control API，
@@ -104,7 +111,7 @@ impl Vp8Encoder {
             self.pending_keyframe = false;
         }
 
-        let i420 = bgra_to_i420(bgra, self.width, self.height);
+        bgra_to_i420(bgra, self.width, self.height, &mut self.i420_buf);
 
         // 帧时间戳：基于已编码帧数与帧率推算（毫秒）
         let fps_denom = (self.fps as u64).max(1);
@@ -114,7 +121,7 @@ impl Vp8Encoder {
         let mut out = Vec::new();
         let packets = self
             .encoder
-            .encode(pts, &i420)
+            .encode(pts, &self.i420_buf)
             .map_err(|e| ScreenShareError::VideoEncode(format!("VP8 编码失败: {e}")))?;
 
         for frame in packets {
@@ -143,11 +150,13 @@ impl Vp8Encoder {
     }
 
     /// 画面宽度
+    #[allow(dead_code)]
     pub fn width(&self) -> usize {
         self.width
     }
 
     /// 画面高度
+    #[allow(dead_code)]
     pub fn height(&self) -> usize {
         self.height
     }
@@ -158,12 +167,11 @@ impl Vp8Encoder {
 /// 输出布局：Y 平面 (width*height) + U 平面 ((width/2)*(height/2)) + V 平面 ((width/2)*(height/2))。
 /// 色度下采样：对 2x2 像素块的 R/G/B 分别取平均后计算 U、V。
 /// 采用 BT.601 转换公式（定点运算，避免浮点开销）。
-fn bgra_to_i420(bgra: &[u8], width: usize, height: usize) -> Vec<u8> {
+fn bgra_to_i420(bgra: &[u8], width: usize, height: usize, out: &mut [u8]) {
     let y_size = width * height;
     let uv_w = width / 2;
     let uv_h = height / 2;
     let uv_size = uv_w * uv_h;
-    let mut out = vec![0u8; y_size + 2 * uv_size];
 
     // 拆分 Y / U / V 三个平面（split_at_mut 避免借用冲突）
     let (y_plane, uv) = out.split_at_mut(y_size);
@@ -211,8 +219,6 @@ fn bgra_to_i420(bgra: &[u8], width: usize, height: usize) -> Vec<u8> {
             v_plane[j * uv_w + i] = v.clamp(0, 255) as u8;
         }
     }
-
-    out
 }
 
 #[cfg(test)]
@@ -225,8 +231,9 @@ mod tests {
         let width = 4;
         let height = 4;
         let bgra = vec![0u8; width * height * 4];
-        let i420 = bgra_to_i420(&bgra, width, height);
         let expected = width * height + 2 * (width / 2) * (height / 2);
+        let mut i420 = vec![0u8; expected];
+        bgra_to_i420(&bgra, width, height, &mut i420);
         assert_eq!(i420.len(), expected);
     }
 
@@ -235,8 +242,9 @@ mod tests {
         // 全黑 BGRA → Y 应接近 0，U/V 应为 128（色度中性）
         let width = 2;
         let height = 2;
-        let bgra = vec![0u8, 0u8, 0u8, 255u8].repeat(width * height);
-        let i420 = bgra_to_i420(&bgra, width, height);
+        let bgra = [0u8, 0u8, 0u8, 255u8].repeat(width * height);
+        let mut i420 = vec![0u8; width * height + 2 * (width / 2) * (height / 2)];
+        bgra_to_i420(&bgra, width, height, &mut i420);
         // Y 平区
         assert_eq!(i420[0], 0);
         // U 平区（偏移 y_size=4）

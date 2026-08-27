@@ -8,6 +8,7 @@ const REPO_API_URL: &str = "https://api.github.com/repos/AutoSync/AutoSync/relea
 
 /// GitHub Release 的精简响应结构
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct ReleaseInfo {
     pub tag_name: String,
     pub name: String,

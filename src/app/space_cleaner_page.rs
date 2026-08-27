@@ -2,6 +2,7 @@
 
 use eframe::egui;
 use std::path::PathBuf;
+use walkdir::WalkDir;
 
 use super::AutosyncApp;
 use super::theme;
@@ -26,6 +27,43 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                 }
             }
         });
+
+        // 路径快捷信息
+        if !app.space_scan_root.is_empty() {
+            let root = std::path::PathBuf::from(&app.space_scan_root);
+            if root.exists() {
+                let now = std::time::Instant::now();
+                let need_recompute = match &app.space_quick_stats_cache {
+                    Some((cached_path, _, ts)) => {
+                        cached_path != &app.space_scan_root || now.duration_since(*ts).as_millis() > 2000
+                    }
+                    None => true,
+                };
+                if need_recompute {
+                    let result = quick_dir_stats(&root);
+                    app.space_quick_stats_cache = Some((app.space_scan_root.clone(), result, now));
+                }
+                let (quick_count, quick_size) = app.space_quick_stats_cache.as_ref().map(|(_, r, _)| *r).unwrap_or((0, 0));
+                if quick_count > 0 {
+                    ui.add_space(theme::SP_XS);
+                    ui.colored_label(
+                        theme::TEXT_MUTED,
+                        egui::RichText::new(format!(
+                            "📊 约 {} 个文件 · {}",
+                            quick_count,
+                            format_bytes(quick_size)
+                        ))
+                        .size(11.0),
+                    );
+                }
+            } else {
+                ui.add_space(theme::SP_XS);
+                ui.colored_label(
+                    theme::WARN,
+                    egui::RichText::new("路径不存在").size(11.0),
+                );
+            }
+        }
 
         ui.add_space(theme::SP_SM);
 
@@ -484,4 +522,23 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
             });
         }
     }
+}
+
+fn quick_dir_stats(path: &std::path::Path) -> (u64, u64) {
+    let mut count = 0u64;
+    let mut total = 0u64;
+    const MAX_QUICK: usize = 500;
+    for entry in WalkDir::new(path)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .take(MAX_QUICK)
+    {
+        if entry.file_type().is_file() {
+            count += 1;
+            if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    (count, total)
 }

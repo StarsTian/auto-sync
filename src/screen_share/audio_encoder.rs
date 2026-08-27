@@ -96,6 +96,7 @@ impl OpusAudioEncoder {
     }
 
     /// 返回帧大小（每通道样本数），48kHz 下为 960（对应 20ms）
+    #[allow(dead_code)]
     pub fn frame_size(&self) -> usize {
         self.frame_size
     }

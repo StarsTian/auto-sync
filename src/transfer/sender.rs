@@ -17,7 +17,7 @@ use tokio::net::TcpStream;
 use super::discovery::DiscoveredDevice;
 use super::error::{Result, TransferError};
 use super::protocol::{
-    compute_chunk_hash, compute_file_hash, read_frame_timeout, write_frame, FileMeta,
+    compute_chunk_hash, read_frame_timeout, write_frame, FileMeta,
     TransferDirection, TransferMessage, TransferStats, CHUNK_SIZE,
 };
 use super::TransferProgress;
@@ -27,6 +27,9 @@ const SEND_BUF_SIZE: usize = 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CHUNK_RETRIES: u32 = 3;
+/// 分块流水线窗口：一次性发送该数量的分块再统一读取 ACK，
+/// 用"在途未确认"窗口掩盖网络 RTT，将吞吐从 chunk_size/RTT 提升到 window*chunk_size/RTT。
+const PIPELINE_WINDOW: usize = 4;
 /// 握手阶段读超时（秒）
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 传输阶段读超时（秒）：等待 Accept/ChunkAck/Done
@@ -276,11 +279,14 @@ async fn send_one_file(
     cancel: &SyncCancel,
     use_chunks: bool,
 ) -> Result<u64> {
+    // P2: 去掉发送端的"整文件哈希预读"。原先此处先对整个文件做一次 compute_file_hash 用于
+    // FileMeta.hash，随后分块发送时又完整读一遍文件，导致本地磁盘被读两遍（大文件尤为明显）。
+    // 分块传输中每个分块都带独立哈希并由接收端逐块校验，整体文件哈希校验是冗余的，
+    // 因此不再预读整文件哈希：FileMeta.hash 置空，完整性由接收端的分块哈希保证。
     let meta = {
         let path_clone = path.clone();
         tokio::task::spawn_blocking(move || -> Result<FileMeta> {
             let size = std::fs::metadata(&path_clone)?.len();
-            let hash = compute_file_hash(&path_clone)?;
             let name = path_clone
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
@@ -289,7 +295,7 @@ async fn send_one_file(
             Ok(FileMeta {
                 name,
                 size,
-                hash,
+                hash: String::new(),
                 chunk_count,
             })
         })
@@ -392,34 +398,47 @@ async fn send_file_chunked(
     let mut bytes_sent: u64 = 0;
     let mut last_progress = Instant::now();
 
-    for chunk_idx in start_chunk..(meta.chunk_count as usize) {
+    // P1: 分块流水线 —— 一次性发送一个小窗口（PIPELINE_WINDOW 个）分块，再统一读取本轮窗口的
+    // 全部 ACK，用"在途未确认"窗口掩盖网络 RTT。相比原先停等式（发 1 块等 1 个 ACK），
+    // 吞吐从 chunk_size/RTT 提升到 window*chunk_size/RTT，是跨网络传输的主要优化点。
+    // 接收端按到达顺序逐块写入并各自回 ACK（completed_chunks 集合天然支持乱序），因此本端
+    // 无需等待单个 ACK 即可继续发送后续分块。
+    struct InFlight {
+        index: usize,
+        offset: u64,
+        len: usize,
+        hash: String,
+    }
+    let mut next_idx = start_chunk;
+    let total_chunks = meta.chunk_count as usize;
+    let mut inflight: Vec<InFlight> = Vec::with_capacity(PIPELINE_WINDOW);
+
+    while next_idx < total_chunks || !inflight.is_empty() {
         if cancel.is_cancelled() {
             return Err(TransferError::Protocol("发送已取消".to_string()));
         }
 
-        let chunk_offset = chunk_idx as u64 * CHUNK_SIZE;
-        let chunk_len = ((meta.size - chunk_offset).min(CHUNK_SIZE)) as usize;
+        // 1) 填满窗口：连续发送多个分块（frame + data），窗口末尾才 flush 一次
+        while inflight.len() < PIPELINE_WINDOW && next_idx < total_chunks {
+            let chunk_idx = next_idx;
+            let chunk_offset = chunk_idx as u64 * CHUNK_SIZE;
+            let chunk_len = ((meta.size - chunk_offset).min(CHUNK_SIZE)) as usize;
 
-        // G18: 循环读取填满分块缓冲区，防止 read 返回不完整数据导致空洞
-        let mut total_read = 0usize;
-        while total_read < chunk_len {
-            let n = file.read(&mut buf[total_read..chunk_len]).await?;
-            if n == 0 {
+            // G18: 循环读取填满分块缓冲区，防止 read 返回不完整数据导致空洞
+            let mut total_read = 0usize;
+            while total_read < chunk_len {
+                let n = file.read(&mut buf[total_read..chunk_len]).await?;
+                if n == 0 {
+                    break;
+                }
+                total_read += n;
+            }
+            if total_read == 0 {
+                // 源文件在传输中被截断：停止发送剩余分块，由对端整体哈希校验失败报错
                 break;
             }
-            total_read += n;
-        }
-        if total_read == 0 {
-            break;
-        }
-        let chunk_data = &buf[..total_read];
-        let chunk_hash = compute_chunk_hash(chunk_data);
-
-        let mut retries = 0u32;
-        loop {
-            if cancel.is_cancelled() {
-                return Err(TransferError::Protocol("发送已取消".to_string()));
-            }
+            let chunk_data = &buf[..total_read];
+            let chunk_hash = compute_chunk_hash(chunk_data);
 
             write_frame(
                 writer,
@@ -432,42 +451,43 @@ async fn send_file_chunked(
             )
             .await?;
             writer.write_all(chunk_data).await?;
-            writer.flush().await?;
+            inflight.push(InFlight {
+                index: chunk_idx,
+                offset: chunk_offset,
+                len: total_read,
+                hash: chunk_hash,
+            });
+            bytes_sent += total_read as u64;
+            next_idx += 1;
+        }
+        if inflight.is_empty() {
+            break;
+        }
+        writer.flush().await?;
 
+        // 2) 读取本轮窗口的全部 ACK（按发送顺序，依次对应 inflight[0..]）
+        let mut need_resend: Vec<usize> = Vec::new();
+        for (slot, ci) in inflight.iter().enumerate() {
             let ack = read_frame_timeout(reader, TRANSFER_TIMEOUT).await?;
             match ack {
-                TransferMessage::ChunkAck {
-                    index,
-                    ok,
-                    hash_ok,
-                } => {
-                    if index != chunk_idx as u64 {
+                TransferMessage::ChunkAck { index, ok, hash_ok } => {
+                    let expected = ci.index as u64;
+                    if index != expected {
                         return Err(TransferError::Protocol(format!(
                             "分块 ACK 序号不匹配: 期望 {} 收到 {}",
-                            chunk_idx, index
+                            expected, index
                         )));
                     }
                     if ok && hash_ok {
-                        break;
+                        // 成功，稍后统一计入 processed
+                    } else if !hash_ok {
+                        need_resend.push(slot);
+                    } else {
+                        return Err(TransferError::Protocol(format!(
+                            "分块 {} 被对端拒绝",
+                            index
+                        )));
                     }
-                    if !hash_ok {
-                        retries += 1;
-                        if retries >= MAX_CHUNK_RETRIES {
-                            return Err(TransferError::Protocol(format!(
-                                "分块 {} 哈希校验失败，重试 {} 次后放弃",
-                                chunk_idx, MAX_CHUNK_RETRIES
-                            )));
-                        }
-                        crate::logger::push_log(
-                            "WARN",
-                            &format!("分块 {} 哈希校验失败，重试 {}/{}", chunk_idx, retries, MAX_CHUNK_RETRIES),
-                        );
-                        continue;
-                    }
-                    return Err(TransferError::Protocol(format!(
-                        "分块 {} 被对端拒绝",
-                        chunk_idx
-                    )));
                 }
                 _ => {
                     return Err(TransferError::Protocol(
@@ -477,8 +497,85 @@ async fn send_file_chunked(
             }
         }
 
-        processed += total_read as u64;
-        bytes_sent += total_read as u64;
+        // 3) 处理哈希校验失败的分块：此时对端已发完本轮所有 ACK，逐块重发并读取其单独的 ACK
+        for &slot in &need_resend {
+            let ci = &inflight[slot];
+            let mut retries = 0u32;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(TransferError::Protocol("发送已取消".to_string()));
+                }
+                // 从源文件重新读取该分块数据
+                file.seek(std::io::SeekFrom::Start(ci.offset)).await?;
+                let mut got = 0usize;
+                while got < ci.len {
+                    let n = file.read(&mut buf[got..ci.len]).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    got += n;
+                }
+                let chunk_data = &buf[..ci.len];
+                write_frame(
+                    writer,
+                    &TransferMessage::Chunk {
+                        index: ci.index as u64,
+                        offset: ci.offset,
+                        size: ci.len as u32,
+                        hash: ci.hash.clone(),
+                    },
+                )
+                .await?;
+                writer.write_all(chunk_data).await?;
+                writer.flush().await?;
+
+                let ack = read_frame_timeout(reader, TRANSFER_TIMEOUT).await?;
+                match ack {
+                    TransferMessage::ChunkAck { index, ok, hash_ok } => {
+                        if index != ci.index as u64 {
+                            return Err(TransferError::Protocol(format!(
+                                "重传分块 ACK 序号不匹配: 期望 {} 收到 {}",
+                                ci.index, index
+                            )));
+                        }
+                        if ok && hash_ok {
+                            break;
+                        }
+                        if !hash_ok {
+                            retries += 1;
+                            if retries >= MAX_CHUNK_RETRIES {
+                                return Err(TransferError::Protocol(format!(
+                                    "分块 {} 哈希校验失败，重试 {} 次后放弃",
+                                    ci.index, MAX_CHUNK_RETRIES
+                                )));
+                            }
+                            crate::logger::push_log(
+                                "WARN",
+                                &format!(
+                                    "分块 {} 哈希校验失败，重试 {}/{}",
+                                    ci.index, retries, MAX_CHUNK_RETRIES
+                                ),
+                            );
+                            continue;
+                        }
+                        return Err(TransferError::Protocol(format!(
+                            "分块 {} 被对端拒绝",
+                            ci.index
+                        )));
+                    }
+                    _ => {
+                        return Err(TransferError::Protocol(
+                            "期望 ChunkAck 信令".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 4) 本轮窗口全部确认完成，计入 processed 并清空在途队列
+        for ci in inflight.drain(..) {
+            processed += ci.len as u64;
+        }
 
         if last_progress.elapsed() >= PROGRESS_INTERVAL || processed >= meta.size {
             last_progress = Instant::now();

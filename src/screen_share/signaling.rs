@@ -157,6 +157,7 @@ impl SignalingServerHandle {
     /// 发送方主线程调用此方法将 Answer / ICE 候选 / Welcome / Bye 等信令
     /// 回送给对应接收方。连接已断开时静默忽略。
     /// 使用 try_send 避免在对端消费缓慢时阻塞调用方。
+    #[allow(dead_code)]
     pub async fn send_to(&self, stream_id: &str, signal: ScreenSignal) {
         let guard = self.routes.lock().await;
         if let Some(tx) = guard.get(stream_id) {
@@ -357,7 +358,8 @@ async fn handle_signaling_connection(
                 let _ = write_signal(&mut writer, &ScreenSignal::Bye).await;
                 return;
             }
-            device_name.clone()
+            // 对端设备名不可信：sanitize 后再用于 UI 展示（#5）
+            super::discovery::sanitize_display_name(device_name)
         }
         other => {
             let _ = event_tx.try_send(SignalingEvent::Error(format!(

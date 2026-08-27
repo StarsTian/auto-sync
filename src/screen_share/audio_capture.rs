@@ -24,9 +24,87 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::Sender;
 
 use super::error::{Result, ScreenShareError};
+use super::{PermissionKind, ScreenShareEvent};
+
+// ===== macOS 麦克风权限预检 =====
+//
+// cpal 的 build_input_stream 在 macOS 上会触发系统麦克风权限弹窗，
+// 但被拒绝时错误信息不够明确，且 UI 无法感知。此处通过
+// AVCaptureDevice.authorizationStatusForMediaType: 做真正的预检：
+// - 0 (notDetermined)：未询问，build_input_stream 会触发系统弹窗
+// - 1 (restricted)：受 MDM 等限制，无法授权
+// - 2 (denied)：用户已拒绝
+// - 3 (authorized)：已授权
+// 仅在 denied/restricted 时返回 false，notDetermined 让 cpal 触发弹窗。
+//
+// AVCaptureDevice authorizationStatusForMediaType: 是 Objective-C 类方法，
+// 不能直接作为 C 符号链接，需通过 libobjc 的 objc_msgSend 调用。
+#[cfg(target_os = "macos")]
+mod macos_mic_permission {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_void};
+
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *const c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        // objc_msgSend 使用 (*const c_void, SEL, ...) → isize 签名：
+        // - 第三个参数 AVMediaType 是 NSString*（64 位指针），传 *const c_void
+        // - 返回值 AVAuthorizationStatus 是 NSInteger（isize），不是 u32
+        fn objc_msgSend(obj: *const c_void, sel: *const c_void, arg: *const c_void) -> isize;
+    }
+
+    // AVFoundation 框架导出的 AVMediaTypeAudio 常量（NSString* 指针）。
+    // 旧实现直接传 'soun' 的 four-char code（0x736F756E）作为 u32，
+    // 但 authorizationStatusForMediaType: 期望 NSString* 指针，
+    // u32 在 64 位寄存器中仅占低 32 位，高 32 位未定义，属于类型不匹配。
+    #[link(name = "AVFoundation", kind = "framework")]
+    extern "C" {
+        static AVMediaTypeAudio: *const c_void;
+    }
+
+    /// 返回 true 表示已授权或未决定（允许 cpal 触发系统弹窗）；
+    /// 返回 false 表示被拒绝或受限，应向上层报告权限缺失。
+    pub fn check_microphone_permission() -> bool {
+        unsafe {
+            let class_name = CString::new("AVCaptureDevice").unwrap();
+            let cls = objc_getClass(class_name.as_ptr());
+            if cls.is_null() {
+                // 类不存在（极旧 macOS），回退到已授权
+                return true;
+            }
+            let sel_name = CString::new("authorizationStatusForMediaType:").unwrap();
+            let sel = sel_registerName(sel_name.as_ptr());
+            let status = objc_msgSend(cls, sel, AVMediaTypeAudio);
+            // 0=notDetermined, 3=authorized → 允许继续
+            // 1=restricted, 2=denied → 报告权限缺失
+            status == 0 || status == 3
+        }
+    }
+}
+
+/// 跨平台麦克风权限预检入口。
+/// macOS：调用 AVCaptureDevice API 判定；其它平台视为已授权。
+#[cfg(target_os = "macos")]
+fn preflight_microphone_permission() -> bool {
+    macos_mic_permission::check_microphone_permission()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn preflight_microphone_permission() -> bool {
+    true
+}
+
+/// 公共麦克风权限预检入口：供 UI 层"重新检测"按钮调用。
+///
+/// 返回 `true` 表示已授权或未决定（允许 cpal 触发系统弹窗），
+/// `false` 表示被拒绝或受限。
+pub fn check_microphone_permission() -> bool {
+    preflight_microphone_permission()
+}
 
 /// 一帧音频数据：PCM 16-bit 交错采样
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct AudioFrame {
     /// PCM 16-bit 交错采样数据（立体声时左右声道交替排列）
     pub samples: Vec<i16>,
@@ -64,6 +142,7 @@ impl Default for AudioCaptureConfig {
 /// # 参数
 /// - `cancel`: 共享取消标志，触发后线程退出
 /// - `frame_tx`: 音频帧发送端（建议使用 bounded(4) 通道，满时丢帧）
+/// - `event_tx`: 事件通道：麦克风权限缺失等致命错误经此通知主线程
 ///
 /// # 返回
 /// 线程句柄。线程内部的设备/配置错误通过日志记录后线程自行退出，
@@ -71,18 +150,35 @@ impl Default for AudioCaptureConfig {
 pub fn start_audio_capture(
     cancel: crate::sync_engine::SyncCancel,
     frame_tx: Sender<AudioFrame>,
+    event_tx: crossbeam_channel::Sender<ScreenShareEvent>,
 ) -> Result<std::thread::JoinHandle<()>> {
     let handle = std::thread::Builder::new()
         .name("audio-capture".to_string())
         .spawn(move || {
-            run_audio_capture(cancel, frame_tx);
+            run_audio_capture(cancel, frame_tx, event_tx);
         })
         .map_err(|e| ScreenShareError::AudioCapture(format!("无法启动音频捕获线程: {}", e)))?;
     Ok(handle)
 }
 
 /// 音频捕获主逻辑：运行在独立线程中
-fn run_audio_capture(cancel: crate::sync_engine::SyncCancel, frame_tx: Sender<AudioFrame>) {
+fn run_audio_capture(
+    cancel: crate::sync_engine::SyncCancel,
+    frame_tx: Sender<AudioFrame>,
+    event_tx: crossbeam_channel::Sender<ScreenShareEvent>,
+) {
+    // macOS 麦克风权限预检：被拒绝/受限时通知主线程并退出
+    if !preflight_microphone_permission() {
+        crate::logger::push_log(
+            "ERROR",
+            "麦克风权限被拒绝，音频捕获已停止（请在系统设置中授权）",
+        );
+        let _ = event_tx.try_send(ScreenShareEvent::PermissionDenied(
+            PermissionKind::Microphone,
+        ));
+        return;
+    }
+
     // 获取默认音频主机
     let host = cpal::default_host();
 

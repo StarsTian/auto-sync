@@ -35,6 +35,7 @@ impl ChatMessage {
     ///
     /// 信令兜底路径使用此方法：当聊天消息通过信令 TCP 传递时，
     /// 传入发送方的时间戳，保证收发双方显示一致。
+    #[allow(dead_code)]
     pub fn new_with_timestamp(text: String, from: String, timestamp: u64) -> Self {
         Self {
             text,

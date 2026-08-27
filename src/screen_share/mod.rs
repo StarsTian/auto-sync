@@ -52,8 +52,18 @@ pub enum ScreenShareMode {
     Receiver,
 }
 
+/// 权限缺失类型（用于 UI 显示针对性提示）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionKind {
+    /// macOS 屏幕录制权限
+    ScreenRecording,
+    /// macOS 麦克风权限
+    Microphone,
+}
+
 /// 投屏事件（后台线程 → 主线程，通过 crossbeam channel）
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum ScreenShareEvent {
     /// 发现的发送方列表更新（接收方模式）
     SendersUpdated(Vec<ScreenSenderDevice>),
@@ -77,8 +87,8 @@ pub enum ScreenShareEvent {
     },
     /// 错误
     Error(String),
-    /// macOS 屏幕录制权限缺失
-    PermissionDenied,
+    /// macOS 权限缺失（屏幕录制或麦克风）
+    PermissionDenied(PermissionKind),
 }
 
 /// 投屏统计
@@ -148,4 +158,5 @@ pub const MAX_VIEWERS: usize = 10;
 pub const MAX_CHAT_MESSAGES: usize = 500;
 
 /// 共享的取消标志类型别名
+#[allow(dead_code)]
 pub type CancelFlag = Arc<std::sync::atomic::AtomicBool>;

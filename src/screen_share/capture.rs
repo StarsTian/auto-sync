@@ -16,13 +16,78 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use scrap::{Capturer, Display};
 
 use super::error::{Result, ScreenShareError};
+use super::{PermissionKind, ScreenShareEvent};
 use crate::sync_engine::SyncCancel;
 
 /// WouldBlock 重试次数上限
 const MAX_WOULD_BLOCK_RETRIES: usize = 10;
 
+/// Capturer 创建重试次数（macOS 上 CGDisplayStreamStart 可能因
+/// 旧 stream 未完全停止、系统刚唤醒、显示器热插拔等暂时性原因失败）
+const MAX_CAPTURER_NEW_RETRIES: usize = 5;
+
+// ===== macOS 屏幕录制权限预检 =====
+//
+// 历史问题：旧实现仅靠 CGDisplayStreamStart 的失败反推权限状态，
+// 但该 API 在已授权情况下也会因暂时性原因返回非 Success，
+// 导致反复误弹"屏幕录制权限未授权"。
+// 修复：用 macOS 10.15+ 官方 API CGPreflightScreenCaptureAccess /
+// CGRequestScreenCaptureAccess 做真正的权限判定。
+#[cfg(target_os = "macos")]
+mod macos_permission {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        /// macOS 10.15+：检查当前进程是否已获得屏幕录制权限，不弹窗。
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        /// macOS 10.15+：若未授权则触发系统授权弹窗（仅一次），返回是否已授权。
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+
+    /// 已授权返回 true；未授权时触发系统授权流程。
+    /// 注意：CGRequestScreenCaptureAccess 一次运行期内只会弹一次系统对话框，
+    /// 若用户拒绝过，后续调用返回 false 且不再弹窗，需引导用户去系统设置开启。
+    pub fn ensure_permission() -> bool {
+        unsafe {
+            if CGPreflightScreenCaptureAccess() {
+                return true;
+            }
+            // 触发系统授权弹窗（若此前未弹过）
+            CGRequestScreenCaptureAccess()
+        }
+    }
+}
+
+/// 跨平台权限预检入口。
+/// macOS：调用官方 API 判定；
+/// Windows/Linux：无统一权限框架，视为已授权，运行时由 Capturer 创建重试兜底。
+#[cfg(target_os = "macos")]
+fn preflight_screen_permission() -> bool {
+    macos_permission::ensure_permission()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn preflight_screen_permission() -> bool {
+    // Windows/Linux 无类似 macOS TCC 的统一屏幕录制权限框架：
+    // - Windows：DXGI Desktop Duplication 在会话锁定、远程桌面（WDDM 限制）、
+    //   以服务方式运行（Session 0 隔离）等场景下会失败，但这些属于"会话隔离"
+    //   而非"权限缺失"，无法通过预检 API 判定，交由 Capturer 创建重试兜底。
+    // - Linux：X11 抓取无权限限制（Wayland 下 scrap 需 PipeWire，但当前 vendor/scrap
+    //   仅实现 X11 路径），同样视为已授权。
+    true
+}
+
+/// 公共权限预检入口：供 UI 层"重新检测"按钮调用。
+///
+/// 返回 `true` 表示已授权（可继续启动投屏），`false` 表示未授权。
+/// 注意：macOS 屏幕录制权限变更后，TCC 缓存需要重启进程才生效，
+/// 即使此处返回 `true`，实际创建 Capturer 时仍可能失败。
+pub fn check_screen_permission() -> bool {
+    preflight_screen_permission()
+}
+
 /// 单帧屏幕画面（BGRA 格式）
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct Frame {
     /// 像素数据，BGRA 格式
     pub data: Vec<u8>,
@@ -53,30 +118,84 @@ impl ScreenCapturer {
     ///
     /// `display_idx` 显示器索引（0 为主显示器）
     /// `fps` 目标帧率，用于计算帧间隔与重试等待时长
+    ///
+    /// macOS 流程：
+    /// 1. 先用 CGPreflightScreenCaptureAccess / CGRequestScreenCaptureAccess 做真正的权限判定，
+    ///    避免把权限问题与 CGDisplayStreamStart 的其它失败混淆。
+    /// 2. 创建 Capturer 时对 CGDisplayStreamStart 的暂时性失败做指数退避重试，
+    ///    覆盖旧 stream 未完全停止、系统刚从睡眠唤醒、显示器热插拔等场景。
     pub fn new(display_idx: usize, fps: u32) -> Result<Self> {
-        let displays = Display::all().map_err(|e| {
-            ScreenShareError::Capture(format!("枚举显示器失败: {e}"))
-        })?;
-        let display_count = displays.len();
-        let display = displays.into_iter().nth(display_idx).ok_or_else(|| {
-            ScreenShareError::Capture(format!(
-                "显示器索引 {display_idx} 越界，仅检测到 {display_count} 个显示器"
-            ))
-        })?;
-        let width = display.width();
-        let height = display.height();
+        // macOS 权限预检：未授权则直接返回 PermissionDenied，不进入 stream 创建流程
+        if !preflight_screen_permission() {
+            return Err(ScreenShareError::PermissionDenied);
+        }
 
-        let capturer = Capturer::new(display).map_err(|e| {
-            let msg = e.to_string();
-            if is_permission_error(&msg) {
-                ScreenShareError::PermissionDenied
-            } else if msg.contains("CGDisplayStreamStart failed") {
-                // CGDisplayStreamStart 失败在 macOS 上最常见的原因是缺少屏幕录制权限，
-                // 即使 is_permission_error 未匹配，也提示用户检查权限
-                ScreenShareError::PermissionDenied
-            } else {
-                ScreenShareError::Capture(format!("创建 Capturer 失败: {msg}"))
+        // Capturer 创建带重试：CGDisplayStreamStart（macOS）等可能在已授权情况下
+        // 因旧 stream 未完全停止、系统刚唤醒、显示器热插拔等暂时性原因失败。
+        // 每轮重新枚举显示器以应对热插拔，并避免依赖 Display: Clone（非所有平台实现）。
+        let mut last_err: Option<String> = None;
+        let mut capturer: Option<Capturer> = None;
+        let mut width = 0usize;
+        let mut height = 0usize;
+
+        for attempt in 0..MAX_CAPTURER_NEW_RETRIES {
+            let display = match Display::all() {
+                Ok(ds) => {
+                    let count = ds.len();
+                    match ds.into_iter().nth(display_idx) {
+                        Some(d) => {
+                            width = d.width();
+                            height = d.height();
+                            d
+                        }
+                        None => {
+                            return Err(ScreenShareError::Capture(format!(
+                                "显示器索引 {display_idx} 越界，仅检测到 {count} 个显示器"
+                            )));
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(format!("枚举显示器失败: {e}"));
+                    let backoff = Duration::from_millis(50u64 << attempt);
+                    thread::sleep(backoff);
+                    continue;
+                }
+            };
+
+            match Capturer::new(display) {
+                Ok(c) => {
+                    capturer = Some(c);
+                    break;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    // 仅在错误信息明确指向权限/授权时才判定为权限错误
+                    if is_permission_error(&msg) {
+                        return Err(ScreenShareError::PermissionDenied);
+                    }
+                    last_err = Some(msg);
+                    // 指数退避：50ms, 100ms, 200ms, 400ms, 800ms
+                    let backoff = Duration::from_millis(50u64 << attempt);
+                    crate::logger::push_log(
+                        "WARN",
+                        &format!(
+                            "创建 Capturer 失败（第 {} 次，{}ms 后重试）: {}",
+                            attempt + 1,
+                            backoff.as_millis(),
+                            last_err.as_deref().unwrap_or("unknown")
+                        ),
+                    );
+                    thread::sleep(backoff);
+                }
             }
+        }
+
+        let capturer = capturer.ok_or_else(|| {
+            ScreenShareError::Capture(format!(
+                "创建 Capturer 失败（已重试 {MAX_CAPTURER_NEW_RETRIES} 次）: {}",
+                last_err.unwrap_or_else(|| "unknown".to_string())
+            ))
         })?;
 
         Ok(Self {
@@ -140,11 +259,13 @@ impl ScreenCapturer {
     }
 
     /// 画面宽度
+    #[allow(dead_code)]
     pub fn width(&self) -> usize {
         self.width
     }
 
     /// 画面高度
+    #[allow(dead_code)]
     pub fn height(&self) -> usize {
         self.height
     }
@@ -175,10 +296,12 @@ pub fn list_displays() -> Vec<(usize, String)> {
 }
 
 /// 捕获线程句柄：持有线程 JoinHandle，drop 时自动等待退出
+#[allow(dead_code)]
 pub struct CaptureThread {
     handle: Option<thread::JoinHandle<()>>,
 }
 
+#[allow(dead_code)]
 impl CaptureThread {
     /// 从已有 JoinHandle 构造
     pub fn new(handle: thread::JoinHandle<()>) -> Self {
@@ -211,10 +334,12 @@ impl Drop for CaptureThread {
 /// `capturer` 已配置好的捕获器
 /// `cancel` 取消标志（主线程触发后线程退出）
 /// `frame_tx` 帧推送通道
+/// `event_tx` 事件通道：权限缺失等致命错误经此通知主线程
 pub fn start_capture_thread(
     mut capturer: ScreenCapturer,
     cancel: SyncCancel,
     frame_tx: crossbeam_channel::Sender<Frame>,
+    event_tx: crossbeam_channel::Sender<ScreenShareEvent>,
 ) -> Result<thread::JoinHandle<()>> {
     // 将取消标志注入捕获器，使 capture_frame 在 WouldBlock 等待期间能及时响应取消
     capturer.set_cancel(cancel.clone());
@@ -233,22 +358,27 @@ pub fn start_capture_thread(
                         // 通道满则丢弃：try_send 失败说明接收方尚未消费上一帧，
                         // 直接跳过本帧，保证接收方始终拿到最新画面
                         let _ = frame_tx.try_send(frame);
+                        // 成功拿到帧后不再额外 sleep：
+                        // capture_frame 内部在帧未就绪时已按帧间隔等待，
+                        // 此处再 sleep 会导致实际帧率约为目标值的一半。
                     }
                     Err(ScreenShareError::PermissionDenied) => {
                         crate::logger::push_log(
                             "ERROR",
                             "屏幕录制权限被拒绝，捕获线程退出（请在系统设置中授权）",
                         );
+                        // 通知主线程：用户在运行期间撤销权限时 UI 能立即响应
+                        let _ = event_tx.try_send(ScreenShareEvent::PermissionDenied(
+                            PermissionKind::ScreenRecording,
+                        ));
                         break;
                     }
                     Err(e) => {
-                        // 非致命错误：记录日志后继续重试
+                        // 非致命错误：记录日志后短暂等待再重试，避免 busy-loop
                         crate::logger::push_log("WARN", &format!("捕获帧失败: {e}，重试中"));
                         thread::sleep(interval);
                     }
                 }
-
-                thread::sleep(interval);
             }
         })
         .map_err(|e| ScreenShareError::Capture(format!("启动屏幕捕获线程失败: {e}")))?;
@@ -273,12 +403,20 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// 判断错误信息是否与 macOS 屏幕录制权限相关
+/// 判断错误信息是否明确指向权限/授权问题
+///
+/// 设计原则：
+/// - 权限判定应优先依赖 `preflight_screen_permission`（CGPreflightScreenCaptureAccess），
+///   它是 macOS 10.15+ 的权威 API。
+/// - 本函数仅作为运行时兜底：当 scrap 在已通过预检的情况下仍返回明确包含
+///   "not authorized" / "screen recording" 等字样的错误时，才判定为权限问题。
+/// - 严禁把 "CGDisplayStreamStart failed" 等同于权限错误：该错误在已授权情况下
+///   也会因旧 stream 未完全停止、系统刚唤醒、显示器热插拔等暂时性原因出现，
+///   需由调用方做重试而非提示权限缺失。
 fn is_permission_error(msg: &str) -> bool {
     let lower = msg.to_lowercase();
-    lower.contains("permission")
-        || lower.contains("not authorized")
+    // 仅匹配明确指向授权状态的短语，避免误判暂时性错误
+    lower.contains("not authorized")
         || lower.contains("screen recording")
-        || lower.contains("cgdisplaystream")
-        || lower.contains("tcc")
+        || lower.contains("recording permission")
 }

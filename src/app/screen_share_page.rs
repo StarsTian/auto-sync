@@ -49,18 +49,78 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
 fn render_error_banner(ui: &mut egui::Ui, app: &mut AutosyncApp) {
     // macOS 权限缺失提示
     if app.screen_permission_denied {
-        ui_helpers::card_with_header(ui, "权限缺失", theme::DANGER, |ui| {
+        // 根据权限类型显示针对性提示
+        let is_mic = matches!(
+            app.screen_permission_kind,
+            Some(crate::screen_share::PermissionKind::Microphone)
+        );
+        let (perm_name, settings_path) = if is_mic {
+            ("麦克风", "系统设置 → 隐私与安全性 → 麦克风")
+        } else {
+            ("屏幕录制", "系统设置 → 隐私与安全性 → 屏幕录制")
+        };
+
+        // 屏幕录制权限缺失时已停止投屏，用 danger 样式；
+        // 麦克风权限缺失时投屏仍在运行，用 warning 样式。
+        let header_style = if is_mic { theme::WARN } else { theme::DANGER };
+
+        ui_helpers::card_with_header(ui, "权限缺失", header_style, |ui| {
             ui.colored_label(
-                theme::DANGER,
-                egui::RichText::new("macOS 屏幕录制权限未授权。请前往 系统设置 → 隐私与安全性 → 屏幕录制，允许 AutoSync。")
-                    .size(13.0),
+                header_style,
+                egui::RichText::new(format!(
+                    "macOS {}权限未授权。请前往 {}，允许 AutoSync。",
+                    perm_name, settings_path
+                ))
+                .size(13.0),
+            );
+            // 麦克风权限缺失时投屏仍在运行，补充说明
+            if is_mic {
+                ui.add_space(theme::SP_XS);
+                ui.colored_label(
+                    theme::TEXT_MUTED,
+                    egui::RichText::new("当前投屏仍在运行，但音频不可用。")
+                        .size(12.0),
+                );
+            }
+            ui.add_space(theme::SP_XS);
+            // macOS TCC 缓存提示：权限变更后需重启进程
+            ui.colored_label(
+                theme::TEXT_MUTED,
+                egui::RichText::new("提示：授权后通常需要重启 AutoSync 才能生效。")
+                    .size(11.0),
             );
             ui.add_space(theme::SP_SM);
             ui.horizontal(|ui| {
                 if ui.button("重新检测").clicked() {
-                    app.screen_permission_denied = false;
+                    // 根据权限类型调用对应的预检函数
+                    let granted = match app.screen_permission_kind {
+                        Some(crate::screen_share::PermissionKind::Microphone) => {
+                            crate::screen_share::audio_capture::check_microphone_permission()
+                        }
+                        _ => {
+                            crate::screen_share::capture::check_screen_permission()
+                        }
+                    };
+                    if granted {
+                        app.screen_permission_denied = false;
+                        app.screen_permission_kind = None;
+                        // 屏幕录制：提示重新发起投屏；
+                        // 麦克风：提示下次投屏将包含音频（当前投屏仍在运行）
+                        let msg = if is_mic {
+                            "权限检测已通过，下次投屏时将包含音频"
+                        } else {
+                            "权限检测已通过，请重新发起投屏"
+                        };
+                        app.screen_error = Some(msg.to_string());
+                    } else {
+                        app.screen_error = Some(format!(
+                            "{}权限仍未授权，请前往系统设置开启后重启 AutoSync",
+                            perm_name
+                        ));
+                    }
                 }
-                if ui.button("停止投屏").clicked() {
+                // 屏幕录制权限缺失时投屏已停止，显示"停止投屏"按钮作为安全兜底
+                if !is_mic && ui.button("停止投屏").clicked() {
                     app.stop_screen_share();
                 }
             });
@@ -82,6 +142,34 @@ fn render_error_banner(ui: &mut egui::Ui, app: &mut AutosyncApp) {
         });
         ui.add_space(theme::SP_SM);
     }
+}
+
+/// 导航栏：返回首页按钮 + 当前模式标题
+///
+/// `show_back_button` 为 true 时显示"返回首页"按钮（调用 stop_screen_share 回到 Idle），
+/// 为 false 时不显示（已连接的接收方有自己的导航逻辑）。
+fn render_nav_bar(ui: &mut egui::Ui, app: &mut AutosyncApp, title: &str, _show_back_button: bool) {
+    ui.horizontal(|ui| {
+        if ui.button("返回首页").clicked() {
+            app.stop_screen_share();
+        }
+        ui.label(
+            egui::RichText::new(title)
+                .strong()
+                .size(15.0)
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (mode_text, color) = match app.screen_mode {
+                crate::screen_share::ScreenShareMode::Sender => ("发送方", theme::PRIMARY),
+                crate::screen_share::ScreenShareMode::Receiver => ("接收方", theme::ACCENT),
+                crate::screen_share::ScreenShareMode::Idle => ("", theme::TEXT_MUTED),
+            };
+            if !mode_text.is_empty() {
+                ui_helpers::status_pill(ui, mode_text, color);
+            }
+        });
+    });
 }
 
 /// 模式选择卡片（Idle 状态）
@@ -123,9 +211,7 @@ fn render_mode_selector(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                 ui.add_space(theme::SP_SM);
                 if ui.button("浏览发送方").clicked() {
                     app.start_screen_browse();
-                    // 进入接收方模式（但仍需选中发送方后连接）
-                    app.screen_mode = crate::screen_share::ScreenShareMode::Receiver;
-                    // 标记尚未连接：screen_handle 为 None 表示浏览中未连接
+                    // screen_mode 在 start_screen_browse 成功时设置为 Receiver
                 }
             });
         });
@@ -134,6 +220,15 @@ fn render_mode_selector(ui: &mut egui::Ui, app: &mut AutosyncApp) {
 
 /// 发送方面板
 fn render_sender_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
+    // 导航栏：返回首页 + 投屏状态
+    render_nav_bar(ui, app, "投屏发送方", true);
+
+    ui.add_space(theme::SP_MD);
+
+    // 投屏状态横幅（Zoom 风格：明确告知"正在分享"及分享的屏幕）
+    render_sender_status(ui, app);
+    ui.add_space(theme::SP_MD);
+
     // 投屏参数设置
     ui_helpers::card_with_header(ui, "投屏设置", theme::PRIMARY, |ui| {
         egui::Grid::new("screen-sender-settings")
@@ -255,10 +350,119 @@ fn render_sender_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
     });
 }
 
+/// 投屏状态横幅（Zoom 风格）
+///
+/// 明确告知用户：
+/// - 是否发起成功（绿/黄状态）
+/// - 正在分享的是哪块屏幕（显示器编号 + 分辨率）
+/// - 当前帧率 / 码率 / 信令端口
+fn render_sender_status(ui: &mut egui::Ui, app: &mut AutosyncApp) {
+    let (accent, title, desc) = if app.screen_started {
+        (
+            theme::SUCCESS,
+            "投屏进行中",
+            "本机屏幕正在通过局域网广播，其他设备可在「接收投屏」中发现并连接。",
+        )
+    } else {
+        (
+            theme::WARN,
+            "正在启动投屏...",
+            "正在初始化屏幕捕获与信令服务，请稍候。",
+        )
+    };
+
+    ui_helpers::card_with_header(ui, title, accent, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            // 状态圆点
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(12.0, 12.0),
+                egui::Sense::hover(),
+            );
+            ui.painter().circle_filled(
+                rect.center(),
+                5.0,
+                accent,
+            );
+
+            ui.colored_label(
+                theme::TEXT_SECONDARY,
+                egui::RichText::new(desc).size(12.0),
+            );
+        });
+
+        ui.add_space(theme::SP_SM);
+
+        // 正在分享的屏幕信息（核心：告知分享的是哪块屏）
+        let display_labels: Vec<String> = app
+            .screen_displays
+            .iter()
+            .map(|(idx, res)| format!("显示器 {} ({})", idx, res))
+            .collect();
+        let selected_idx = app.screen_display_idx.min(display_labels.len().saturating_sub(1));
+        let display_text = if display_labels.is_empty() {
+            "未检测到显示器".to_string()
+        } else {
+            display_labels.get(selected_idx).cloned().unwrap_or_default()
+        };
+
+        egui::Grid::new("screen-sender-status-grid")
+            .num_columns(2)
+            .spacing(theme::GRID_SPACING)
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("正在分享").strong().size(12.0));
+                ui.colored_label(accent, egui::RichText::new(&display_text).size(13.0).strong());
+                ui.end_row();
+
+                ui.label(egui::RichText::new("帧率").strong().size(12.0));
+                ui.colored_label(
+                    theme::TEXT_PRIMARY,
+                    egui::RichText::new(format!("{} fps", app.screen_fps)).size(12.0),
+                );
+                ui.end_row();
+
+                ui.label(egui::RichText::new("码率").strong().size(12.0));
+                ui.colored_label(
+                    theme::TEXT_PRIMARY,
+                    egui::RichText::new(format!("{} kbps", app.screen_bitrate / 1000)).size(12.0),
+                );
+                ui.end_row();
+
+                ui.label(egui::RichText::new("信令端口").strong().size(12.0));
+                ui.colored_label(
+                    theme::TEXT_PRIMARY,
+                    egui::RichText::new(if app.screen_signal_port > 0 {
+                        app.screen_signal_port.to_string()
+                    } else {
+                        "等待中...".to_string()
+                    })
+                    .size(12.0),
+                );
+                ui.end_row();
+
+                ui.label(egui::RichText::new("在线观众").strong().size(12.0));
+                ui.colored_label(
+                    theme::TEXT_PRIMARY,
+                    egui::RichText::new(format!(
+                        "{} / {}",
+                        app.screen_viewers.len(),
+                        crate::screen_share::MAX_VIEWERS
+                    ))
+                    .size(12.0),
+                );
+                ui.end_row();
+            });
+    });
+}
+
 /// 接收方面板
 fn render_receiver_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
-    // 如果尚未连接到发送方，显示发送方列表
+    // 如果尚未连接到发送方，显示发送方列表（浏览中）
     if app.screen_handle.is_none() {
+        // 导航栏：返回首页 + 浏览状态
+        render_nav_bar(ui, app, "浏览投屏发送方", true);
+
+        ui.add_space(theme::SP_MD);
+
         ui_helpers::card_with_header(ui, "发现的投屏发送方", theme::PRIMARY, |ui| {
             if app.screen_senders.is_empty() {
                 ui.vertical_centered(|ui| {
@@ -274,6 +478,11 @@ fn render_receiver_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                     );
                     ui.add_space(theme::SP_SM);
                 });
+                ui.horizontal(|ui| {
+                    if ui.button("刷新").clicked() {
+                        app.refresh_screen_browse();
+                    }
+                });
             } else {
                 egui::Grid::new("screen-senders-grid")
                     .num_columns(3)
@@ -281,7 +490,7 @@ fn render_receiver_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                     .show(ui, |ui| {
                         for (idx, sender) in app.screen_senders.iter().enumerate() {
                             let selected = app.screen_selected_sender == Some(idx);
-                            let label = format!("{}", sender.name);
+                            let label = sender.name.to_string();
                             if ui
                                 .selectable_label(selected, &label)
                                 .clicked()
@@ -309,8 +518,8 @@ fn render_receiver_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("返回").clicked() {
-                            app.stop_screen_share();
+                        if ui.button("刷新").clicked() {
+                            app.refresh_screen_browse();
                         }
                     });
                 });
@@ -320,6 +529,21 @@ fn render_receiver_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
     }
 
     // 已连接：显示视频画面
+    // 导航栏：返回列表（断开但保持浏览）
+    ui.horizontal(|ui| {
+        if ui.button("返回列表").clicked() {
+            app.disconnect_screen_receiver();
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.colored_label(
+                theme::TEXT_MUTED,
+                egui::RichText::new("投屏接收方").size(12.0),
+            );
+        });
+    });
+
+    ui.add_space(theme::SP_MD);
+
     ui_helpers::card_with_header(ui, "投屏画面", theme::PRIMARY, |ui| {
         // 拉取最新视频帧并更新纹理
         update_video_texture(ui, app);
@@ -368,7 +592,7 @@ fn render_receiver_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .button(egui::RichText::new("断开").color(theme::DANGER))
+                    .button(egui::RichText::new("断开并退出").color(theme::DANGER))
                     .clicked()
                 {
                     app.stop_screen_share();
@@ -515,7 +739,7 @@ fn update_video_texture(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                     Ok(g) => g,
                     Err(_) => return,
                 };
-                guard.as_ref().map(|f| Arc::clone(f))
+                guard.as_ref().map(Arc::clone)
             };
             frame_arc.map(|f| (f.rgba.clone(), f.width, f.height))
         }

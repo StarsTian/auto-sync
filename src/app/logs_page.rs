@@ -116,6 +116,14 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                                 .color(theme::TEXT_PRIMARY)
                                 .size(12.0),
                         );
+                        let log_text = format!("[{}] {} {}", entry.timestamp, entry.level, entry.message);
+                        if ui
+                            .button("📋")
+                            .on_hover_text("复制日志")
+                            .clicked()
+                        {
+                            ui.output_mut(|o| o.copied_text = log_text);
+                        }
                     });
                     ui.add_space(theme::SP_XS);
                 }

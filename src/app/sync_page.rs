@@ -217,7 +217,12 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                 format!("开始同步（{} 个目标）", to_sync.len())
             };
             ui.horizontal(|ui| {
-                if ui_helpers::primary_button(ui, &btn_label).clicked() {
+                let btn_label = if app.disk_check_estimating {
+                    "估算中…".to_string()
+                } else {
+                    btn_label
+                };
+                if ui_helpers::primary_button(ui, &btn_label).clicked() && !app.disk_check_estimating {
                     app.start_sync(to_sync.clone());
                 }
                 // 预览按钮：dry-run，不写入任何文件
@@ -232,6 +237,7 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
     }
 
     // 同步完成后展示汇总与失败列表
+    let mut clear_requested = false;
     if let Some(stats) = &app.sync_stats {
         ui.add_space(theme::SP_MD);
         let header = if stats.dry_run { "上次预览结果" } else { "上次同步结果" };
@@ -314,6 +320,14 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                     .collect();
                 ui_helpers::failure_list(ui, &failures, stats.truncated_failures, 200.0);
             }
+
+            ui.add_space(theme::SP_SM);
+            if ui.button("清除结果").clicked() {
+                clear_requested = true;
+            }
         });
+    }
+    if clear_requested {
+        app.clear_sync_results();
     }
 }

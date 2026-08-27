@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 
 /// 卷信息
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct VolumeInfo {
     /// 卷名
     pub name: String,
@@ -207,30 +208,27 @@ where
         // 简单去抖：记录最近处理的 (卷名, 时间)
         let mut last: Option<(String, std::time::Instant)> = None;
         while !stop_flag.load(Ordering::SeqCst) {
-            match rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(Ok(event)) => {
-                    if let EventKind::Create(_) = event.kind {
-                        for path in &event.paths {
-                            if let Some(name) = path.file_name() {
-                                let name = name.to_string_lossy().to_string();
-                                // 1 秒内同名卷不重复处理
-                                let now = std::time::Instant::now();
-                                let dup = last
-                                    .as_ref()
-                                    .map(|(n, t)| {
-                                        n == &name && now.duration_since(*t) < Duration::from_secs(1)
-                                    })
-                                    .unwrap_or(false);
-                                if dup {
-                                    continue;
-                                }
-                                last = Some((name.clone(), now));
-                                on_mount(name);
+            if let Ok(Ok(event)) = rx.recv_timeout(Duration::from_millis(500)) {
+                if let EventKind::Create(_) = event.kind {
+                    for path in &event.paths {
+                        if let Some(name) = path.file_name() {
+                            let name = name.to_string_lossy().to_string();
+                            // 1 秒内同名卷不重复处理
+                            let now = std::time::Instant::now();
+                            let dup = last
+                                .as_ref()
+                                .map(|(n, t)| {
+                                    n == &name && now.duration_since(*t) < Duration::from_secs(1)
+                                })
+                                .unwrap_or(false);
+                            if dup {
+                                continue;
                             }
+                            last = Some((name.clone(), now));
+                            on_mount(name);
                         }
                     }
                 }
-                _ => {}
             }
         }
     });

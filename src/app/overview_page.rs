@@ -240,6 +240,47 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
 
     ui.add_space(theme::SP_MD);
 
+    // 定时同步下次运行时间
+    if app.config.scheduled_sync_enabled {
+        ui_helpers::card_with_header(ui, "定时同步", theme::ACCENT, |ui| {
+            let interval_secs = app.config.scheduled_sync_interval_min * 60;
+            let next_run = match app.last_scheduled_sync {
+                Some(t) => {
+                    let elapsed = t.elapsed().as_secs();
+                    if elapsed < interval_secs {
+                        let remaining = interval_secs - elapsed;
+                        Some(format!(
+                            "下次同步: {}分{}秒后",
+                            remaining / 60,
+                            remaining % 60
+                        ))
+                    } else {
+                        Some("即将触发".to_string())
+                    }
+                }
+                None => Some("首次同步: 启动后触发".to_string()),
+            };
+            if let Some(next) = next_run {
+                ui.horizontal(|ui| {
+                    ui_helpers::status_pill(ui, "定时同步已启用", theme::SUCCESS);
+                    ui.add_space(theme::SP_XS);
+                    ui.colored_label(
+                        theme::TEXT_MUTED,
+                        egui::RichText::new(format!(
+                            "间隔 {} 分钟 · {}",
+                            app.config.scheduled_sync_interval_min,
+                            next
+                        ))
+                        .size(11.0),
+                    );
+                });
+            }
+        });
+        ui.add_space(theme::SP_MD);
+    }
+
+    ui.add_space(theme::SP_MD);
+
     // 快速同步按钮
     ui_helpers::card_with_header(ui, "快速同步", theme::PRIMARY, |ui| {
         if app.sync_running {
@@ -269,6 +310,13 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
         if app.sync_history.is_empty() {
             ui_helpers::empty_state(ui, "⏱", "暂无同步记录");
         } else {
+            ui.horizontal(|ui| {
+                ui_helpers::stat_row(ui, "记录数", &app.sync_history.len().to_string());
+                if ui.button("清除历史").clicked() {
+                    app.clear_sync_history();
+                }
+            });
+            ui.add_space(theme::SP_XS);
             ui_helpers::striped_grid(
                 ui,
                 "sync_history_grid",
@@ -292,8 +340,8 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                         let targets_text = entry.targets.join(", ");
                         ui.colored_label(
                             theme::TEXT_MUTED,
-                            egui::RichText::new(if targets_text.len() > 30 {
-                                format!("{}...", &targets_text[..30])
+                            egui::RichText::new(if targets_text.chars().count() > 30 {
+                                format!("{}...", targets_text.chars().take(30).collect::<String>())
                             } else {
                                 targets_text
                             }).size(11.0),
@@ -394,8 +442,8 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                     // 显示 changelog 摘要（前 200 字符）
                     if !changelog.is_empty() {
                         ui.add_space(theme::SP_XS);
-                        let summary = if changelog.len() > 200 {
-                            format!("{}...", &changelog[..200])
+                        let summary = if changelog.chars().count() > 200 {
+                            format!("{}...", changelog.chars().take(200).collect::<String>())
                         } else {
                             changelog.clone()
                         };

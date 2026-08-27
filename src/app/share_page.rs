@@ -34,6 +34,14 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
         }
 
         render_share_list(ui, app);
+        ui.add_space(theme::SP_MD);
+
+        render_stats_panel(ui, app);
+
+        // 编辑分享弹窗
+        if app.share_editing_token.is_some() {
+            render_edit_modal(ui.ctx(), app);
+        }
     } else {
         render_feature_guide(ui);
     }
@@ -207,7 +215,19 @@ fn render_create_share(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                     .map(|m| format_bytes(m.len()))
                     .unwrap_or_default()
             } else if path.is_dir() {
-                let (count, size) = count_dir(&path);
+                // U2: 目录扫描开销大，仅在路径变化时重新统计，避免每帧卡 UI
+                let (count, size) = if app
+                    .share_form_size_cache
+                    .as_ref()
+                    .map(|(p, _)| p == &app.share_form_path)
+                    .unwrap_or(false)
+                {
+                    app.share_form_size_cache.as_ref().unwrap().1
+                } else {
+                    let result = count_dir(&path);
+                    app.share_form_size_cache = Some((app.share_form_path.clone(), result));
+                    result
+                };
                 format!("{} 个文件 · {}", count, format_bytes(size))
             } else {
                 "路径不存在".to_string()
@@ -294,6 +314,23 @@ fn render_create_share(ui: &mut egui::Ui, app: &mut AutosyncApp) {
             ui.colored_label(
                 theme::TEXT_MUTED,
                 egui::RichText::new("设置后访问者需输入密码才能下载").size(11.0),
+            );
+        });
+
+        ui.add_space(theme::SP_SM);
+
+        // 自定义短链接
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::TEXT_MUTED, "自定义链接");
+            ui.add(
+                egui::TextEdit::singleline(&mut app.share_form_custom_token)
+                    .desired_width(160.0)
+                    .hint_text("留空则随机生成"),
+            );
+            ui.add_space(theme::SP_SM);
+            ui.colored_label(
+                theme::TEXT_MUTED,
+                egui::RichText::new("如 my-doc，生成 http://ip:port/d/my-doc").size(11.0),
             );
         });
 
@@ -392,25 +429,121 @@ fn render_share_list(ui: &mut egui::Ui, app: &mut AutosyncApp) {
             return;
         }
 
+        let filter = match app.share_list_filter {
+            1 => ShareListFilter::File,
+            2 => ShareListFilter::Dir,
+            3 => ShareListFilter::Upload,
+            _ => ShareListFilter::All,
+        };
+        let stats = compute_share_list_stats(&app.share_list_cache);
+        let filtered_records =
+            filter_share_records(&app.share_list_cache, filter, &app.share_list_search);
+
         // 工具栏
         ui.horizontal(|ui| {
             if ui.button("刷新").clicked() {
                 app.refresh_share_list();
             }
             ui.add_space(theme::SP_SM);
-            ui_helpers::stat_row(ui, "分享总数", &app.share_list_cache.len().to_string());
+            ui_helpers::stat_row(ui, "当前结果", &filtered_records.len().to_string());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui_helpers::danger_button(ui, "清除全部").clicked() {
+                    app.clear_all_shares();
+                }
+            });
         });
         ui.add_space(theme::SP_SM);
+
+        // 批量操作工具栏
+        if !app.share_selected_tokens.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("已选 {} 项", app.share_selected_tokens.len())).color(theme::TEXT_SECONDARY));
+                ui.separator();
+                if ui.button("全选/取消").clicked() {
+                    app.toggle_select_all();
+                }
+                if ui.button("批量删除").clicked() {
+                    app.batch_delete_shares();
+                }
+                if ui.button("批量禁用").clicked() {
+                    app.batch_disable_shares();
+                }
+                if ui.button("批量启用").clicked() {
+                    app.batch_enable_shares();
+                }
+            });
+            ui.add_space(theme::SP_SM);
+        } else {
+            ui.horizontal(|ui| {
+                if ui.button("全选").clicked() {
+                    app.toggle_select_all();
+                }
+            });
+            ui.add_space(theme::SP_SM);
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui_helpers::status_pill(ui, &format!("全部 {}", stats.all), theme::PRIMARY);
+            ui_helpers::status_pill(ui, &format!("文件 {}", stats.file), theme::PRIMARY);
+            ui_helpers::status_pill(ui, &format!("目录 {}", stats.dir), theme::ACCENT);
+            ui_helpers::status_pill(ui, &format!("上传 {}", stats.upload), theme::WARN);
+            ui_helpers::status_pill(ui, &format!("启用 {}", stats.enabled), theme::SUCCESS);
+        });
+        ui.add_space(theme::SP_SM);
+
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::TEXT_MUTED, "搜索");
+            ui.add(
+                egui::TextEdit::singleline(&mut app.share_list_search)
+                    .desired_width(220.0)
+                    .hint_text("备注、路径、token"),
+            );
+            if !app.share_list_search.is_empty() && ui.button("清空").clicked() {
+                app.share_list_search.clear();
+            }
+        });
+        ui.add_space(theme::SP_XS);
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(theme::TEXT_MUTED, "筛选");
+            for (idx, item) in [
+                ShareListFilter::All,
+                ShareListFilter::File,
+                ShareListFilter::Dir,
+                ShareListFilter::Upload,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let selected = app.share_list_filter == idx as u8;
+                if ui.selectable_label(selected, item.label()).clicked() {
+                    app.share_list_filter = idx as u8;
+                }
+            }
+        });
+        ui.add_space(theme::SP_SM);
+
+        if filtered_records.is_empty() {
+            ui_helpers::empty_state(ui, "⌕", "没有匹配的分享记录，试试调整搜索词或筛选条件");
+            return;
+        }
 
         egui::ScrollArea::vertical()
             .max_height(400.0)
             .show(ui, |ui| {
                 let mut action: Option<(String, ShareAction)> = None;
-                for record in &app.share_list_cache {
+                for record in filtered_records {
                     // 每条分享记录使用独立小卡片
                     ui_helpers::card_frame(ui, |ui| {
-                        // 第一行：备注 + 类型 + 密码标记
+                        // 第一行：选择框 + 备注 + 类型 + 密码标记
                         ui.horizontal(|ui| {
+                            let mut is_selected = app.share_selected_tokens.contains(&record.token);
+                            if ui.checkbox(&mut is_selected, "").changed() {
+                                if is_selected {
+                                    app.share_selected_tokens.insert(record.token.clone());
+                                } else {
+                                    app.share_selected_tokens.remove(&record.token);
+                                }
+                            }
                             ui.label(
                                 egui::RichText::new(if record.label.is_empty() {
                                     "(未命名)"
@@ -477,6 +610,11 @@ fn render_share_list(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                             } else {
                                 ui_helpers::status_pill(ui, "禁用", theme::WARN);
                             }
+                            ui.add_space(theme::SP_SM);
+                            ui.colored_label(
+                                theme::TEXT_MUTED,
+                                egui::RichText::new(format!("🔑 {}", record.token)).size(11.0),
+                            );
                         });
 
                         ui.add_space(theme::SP_XS);
@@ -487,6 +625,9 @@ fn render_share_list(ui: &mut egui::Ui, app: &mut AutosyncApp) {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let token = record.token.clone();
+                                    if ui.button("编辑").clicked() {
+                                        app.open_edit_share(token.clone());
+                                    }
                                     if ui_helpers::danger_button(ui, "删除").clicked() {
                                         action = Some((token.clone(), ShareAction::Delete));
                                     }
@@ -543,6 +684,104 @@ fn format_bytes(b: u64) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShareListFilter {
+    All,
+    File,
+    Dir,
+    Upload,
+}
+
+impl ShareListFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::File => "文件",
+            Self::Dir => "目录",
+            Self::Upload => "上传",
+        }
+    }
+
+    fn matches(self, kind: &crate::share::ShareKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::File => matches!(kind, crate::share::ShareKind::File { .. }),
+            Self::Dir => matches!(kind, crate::share::ShareKind::Dir { .. }),
+            Self::Upload => matches!(kind, crate::share::ShareKind::Upload { .. }),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ShareListStats {
+    all: usize,
+    file: usize,
+    dir: usize,
+    upload: usize,
+    enabled: usize,
+}
+
+fn compute_share_list_stats(records: &[crate::share::ShareRecord]) -> ShareListStats {
+    let mut stats = ShareListStats::default();
+    for record in records {
+        stats.all += 1;
+        if record.enabled {
+            stats.enabled += 1;
+        }
+        match record.kind {
+            crate::share::ShareKind::File { .. } => stats.file += 1,
+            crate::share::ShareKind::Dir { .. } => stats.dir += 1,
+            crate::share::ShareKind::Upload { .. } => stats.upload += 1,
+        }
+    }
+    stats
+}
+
+fn filter_share_records(
+    records: &[crate::share::ShareRecord],
+    filter: ShareListFilter,
+    keyword: &str,
+) -> Vec<crate::share::ShareRecord> {
+    let keyword = keyword.trim().to_ascii_lowercase();
+    records
+        .iter()
+        .filter(|record| filter.matches(&record.kind))
+        .filter(|record| {
+            if keyword.is_empty() {
+                return true;
+            }
+            let path_label = record.kind.path_label();
+            contains_ignore_ascii_case(record.label.as_str(), &keyword)
+                || contains_ignore_ascii_case(&path_label, &keyword)
+                || contains_ignore_ascii_case(record.token.as_str(), &keyword)
+                || contains_ignore_ascii_case(record.kind.type_label(), &keyword)
+        })
+        .cloned()
+        .collect()
+}
+
+/// 无分配的 ASCII 不区分大小写 contains 检查
+fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    'outer: for i in 0..=h.len() - n.len() {
+        for (j, &nb) in n.iter().enumerate() {
+            let hb = h[i + j];
+            if hb != nb && hb.to_ascii_lowercase() != nb {
+                continue 'outer;
+            }
+        }
+        return true;
+    }
+    false
+}
+
 /// 递归统计目录下文件数和总大小
 fn count_dir(path: &std::path::Path) -> (u64, u64) {
     let mut file_count = 0u64;
@@ -556,4 +795,312 @@ fn count_dir(path: &std::path::Path) -> (u64, u64) {
         }
     }
     (file_count, total_size)
+}
+
+/// 分享统计面板（读取缓存统计数据）
+fn render_stats_panel(ui: &mut egui::Ui, app: &mut AutosyncApp) {
+    ui_helpers::card_with_header(ui, "下载统计", theme::ACCENT, |ui| {
+        if app.share_stats_cache.is_none() {
+            ui_helpers::empty_state(ui, "📊", "统计数据将在服务启动后自动加载");
+            return;
+        }
+        let stats = app.share_stats_cache.as_ref().unwrap();
+        let total_downloads = stats.total_downloads;
+        let total_bytes = stats.total_bytes;
+        let today_downloads = stats.today_downloads;
+        let today_bytes = stats.today_bytes;
+
+        // 概览卡片
+        ui.horizontal(|ui| {
+            ui_helpers::stat_row(ui, "总下载", &format!("{total_downloads} 次"));
+            ui.separator();
+            ui_helpers::stat_row(ui, "总流量", &format_bytes(total_bytes));
+        });
+        ui.add_space(theme::SP_SM);
+        ui.horizontal(|ui| {
+            ui_helpers::stat_row(ui, "今日下载", &format!("{today_downloads} 次"));
+            ui.separator();
+            ui_helpers::stat_row(ui, "今日流量", &format_bytes(today_bytes));
+        });
+        ui.add_space(theme::SP_MD);
+
+        // 热门分享
+        if !stats.top_shares.is_empty() {
+            ui.label(
+                egui::RichText::new("热门分享")
+                    .strong()
+                    .color(theme::TEXT_SECONDARY),
+            );
+            ui.add_space(theme::SP_SM);
+            for (_token, label, count) in &stats.top_shares {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(label).color(theme::TEXT_PRIMARY));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(format!("{count} 次")).color(theme::MUTED));
+                    });
+                });
+            }
+            ui.add_space(theme::SP_MD);
+        }
+
+        // 下载趋势（简单文本柱状图）
+        if !stats.daily_trend.is_empty() {
+            ui.label(
+                egui::RichText::new("近 7 天趋势")
+                    .strong()
+                    .color(theme::TEXT_SECONDARY),
+            );
+            ui.add_space(theme::SP_SM);
+            let max_count = stats.daily_trend.iter().map(|(_, c)| *c).max().unwrap_or(1).max(1);
+            for (day, count) in &stats.daily_trend {
+                let bar_len = (*count as f32 / max_count as f32 * 20.0) as usize;
+                let bar: String = "█".repeat(bar_len);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(day)
+                            .family(egui::FontFamily::Monospace)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("{bar} {count}"))
+                            .family(egui::FontFamily::Monospace)
+                            .color(theme::ACCENT),
+                    );
+                });
+            }
+        }
+    });
+}
+
+/// 编辑分享弹窗：修改备注/启用/密码/过期/下载上限，并可重新指向新路径
+fn render_edit_modal(ctx: &egui::Context, app: &mut AutosyncApp) {
+    let token = app.share_editing_token.clone().unwrap_or_default();
+    let kind_label = match app.share_edit_kind {
+        0 => "文件下载",
+        1 => "目录下载",
+        _ => "上传收件箱",
+    };
+    let current_path = app
+        .share_list_cache
+        .iter()
+        .find(|r| r.token == token)
+        .map(|r| r.kind.path_label())
+        .unwrap_or_default();
+    let mut open = true;
+    ui_helpers::centered_modal(ctx, "编辑分享", &mut open, |ui| {
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::TEXT_MUTED, "链接");
+            ui.colored_label(theme::TEXT_PRIMARY, &token);
+            ui.add_space(theme::SP_SM);
+            ui.colored_label(theme::ACCENT, kind_label);
+        });
+        ui.add_space(theme::SP_XS);
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::TEXT_MUTED, "当前路径");
+            ui.colored_label(theme::TEXT_SECONDARY, &current_path);
+        });
+
+        ui.add_space(theme::SP_SM);
+
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::TEXT_MUTED, "备注");
+            ui.add(
+                egui::TextEdit::singleline(&mut app.share_edit_label)
+                    .desired_width(300.0)
+                    .hint_text("可选"),
+            );
+        });
+        ui.add_space(theme::SP_XS);
+        ui.checkbox(&mut app.share_edit_enabled, "启用该分享");
+
+        ui.add_space(theme::SP_SM);
+        ui.colored_label(theme::TEXT_MUTED, "重新指向路径（留空则保持当前）");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.share_edit_new_path)
+                    .desired_width(280.0)
+                    .hint_text("点击右侧按钮重新选择"),
+            );
+            if ui.button("选择…").clicked() {
+                app.pick_edit_path();
+            }
+        });
+
+        ui.add_space(theme::SP_SM);
+        ui.checkbox(&mut app.share_edit_change_pwd, "修改访问密码");
+        if app.share_edit_change_pwd {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.share_edit_password)
+                        .desired_width(220.0)
+                        .hint_text("输入新密码")
+                        .password(true),
+                );
+                ui.checkbox(&mut app.share_edit_clear_pwd, "清除密码");
+            });
+        }
+
+        ui.add_space(theme::SP_XS);
+        ui.checkbox(&mut app.share_edit_change_expire, "修改过期时间");
+        if app.share_edit_change_expire {
+            ui.horizontal_wrapped(|ui| {
+                for preset in ShareExpirePreset::all() {
+                    let selected = app.share_edit_expire == *preset;
+                    if ui
+                        .add(egui::SelectableLabel::new(
+                            selected,
+                            egui::RichText::new(preset.label()).size(12.0),
+                        ))
+                        .clicked()
+                    {
+                        app.share_edit_expire = *preset;
+                    }
+                }
+            });
+        }
+
+        ui.add_space(theme::SP_XS);
+        ui.checkbox(&mut app.share_edit_change_max_dl, "修改下载次数上限");
+        if app.share_edit_change_max_dl {
+            ui.horizontal(|ui| {
+                ui.colored_label(theme::TEXT_MUTED, "上限");
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.share_edit_max_dl)
+                        .desired_width(100.0)
+                        .hint_text("空=不限"),
+                );
+            });
+        }
+
+        if !app.share_edit_message.is_empty() {
+            ui.add_space(theme::SP_XS);
+            ui.colored_label(theme::DANGER, &app.share_edit_message);
+        }
+
+        ui.add_space(theme::SP_MD);
+        ui.horizontal(|ui| {
+            if ui.button("取消").clicked() {
+                app.share_editing_token = None;
+            }
+            if ui_helpers::primary_button(ui, "保存").clicked() {
+                app.apply_edit_share();
+            }
+        });
+    });
+    if !open {
+        app.share_editing_token = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Local;
+    use std::path::PathBuf;
+
+    fn make_record(
+        token: &str,
+        label: &str,
+        kind: crate::share::ShareKind,
+        enabled: bool,
+    ) -> crate::share::ShareRecord {
+        crate::share::ShareRecord {
+            token: token.to_string(),
+            kind,
+            created_at: Local::now(),
+            expires_at: None,
+            max_downloads: None,
+            download_count: 0,
+            enabled,
+            label: label.to_string(),
+            password: None,
+            custom: false,
+        }
+    }
+
+    #[test]
+    fn filter_share_records_by_kind_and_keyword() {
+        let records = vec![
+            make_record(
+                "aaa111",
+                "工作文档",
+                crate::share::ShareKind::File {
+                    path: PathBuf::from("/tmp/work/report.pdf"),
+                    size: 12,
+                    hash: String::new(),
+                },
+                true,
+            ),
+            make_record(
+                "bbb222",
+                "素材目录",
+                crate::share::ShareKind::Dir {
+                    path: PathBuf::from("/tmp/assets"),
+                    file_count: 2,
+                    total_size: 24,
+                },
+                false,
+            ),
+            make_record(
+                "ccc333",
+                "客户收件箱",
+                crate::share::ShareKind::Upload {
+                    dir: PathBuf::from("/tmp/inbox"),
+                    allow_overwrite: false,
+                },
+                true,
+            ),
+        ];
+
+        let filtered = filter_share_records(&records, ShareListFilter::Upload, "客户");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].token, "ccc333");
+    }
+
+    #[test]
+    fn compute_share_list_stats_counts_kinds_and_enabled() {
+        let records = vec![
+            make_record(
+                "aaa111",
+                "文件一",
+                crate::share::ShareKind::File {
+                    path: PathBuf::from("/tmp/a.txt"),
+                    size: 1,
+                    hash: String::new(),
+                },
+                true,
+            ),
+            make_record(
+                "bbb222",
+                "目录一",
+                crate::share::ShareKind::Dir {
+                    path: PathBuf::from("/tmp/dir"),
+                    file_count: 3,
+                    total_size: 9,
+                },
+                false,
+            ),
+            make_record(
+                "ccc333",
+                "上传一",
+                crate::share::ShareKind::Upload {
+                    dir: PathBuf::from("/tmp/upload"),
+                    allow_overwrite: false,
+                },
+                true,
+            ),
+        ];
+
+        let stats = compute_share_list_stats(&records);
+        assert_eq!(
+            stats,
+            ShareListStats {
+                all: 3,
+                file: 1,
+                dir: 1,
+                upload: 1,
+                enabled: 2,
+            }
+        );
+    }
 }

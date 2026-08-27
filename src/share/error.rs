@@ -5,6 +5,7 @@ use thiserror::Error;
 pub type Result<T> = std::result::Result<T, ShareError>;
 
 #[derive(Debug, Error)]
+#[allow(dead_code)]
 pub enum ShareError {
     #[error("分享不存在: {0}")]
     NotFound(String),

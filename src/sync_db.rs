@@ -63,7 +63,20 @@ impl SyncDb {
             return Self::default();
         }
         match fs::read(path) {
-            Ok(data) => serde_json::from_slice(&data).unwrap_or_default(),
+            Ok(data) => {
+                match serde_json::from_slice::<Self>(&data) {
+                    Ok(db) => db,
+                    Err(e) => {
+                        // L10: 解析失败（文件损坏）不再静默丢弃，记录警告后重建空 db。
+                        // 此前 unwrap_or_default 会无提示地丢失所有重命名检测历史。
+                        tracing::warn!(
+                            "同步数据库解析失败，已重建空数据库: {}（原文件可能因崩溃损坏）",
+                            e
+                        );
+                        Self::default()
+                    }
+                }
+            }
             Err(_) => Self::default(),
         }
     }

@@ -1,5 +1,6 @@
 // 配置管理：加载、保存、目标解析、排除规则匹配
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -60,6 +61,9 @@ pub struct Config {
     /// 预编译的 glob 排除规则，避免每次检查时重复编译。
     #[serde(skip)]
     pub compiled_exclude: Vec<glob::Pattern>,
+    /// 预编译的按名称排除集合（Hash 索引），避免每个路径段都做线性扫描。
+    #[serde(skip)]
+    pub compiled_exclude_names: HashSet<String>,
     // ===== 链接分享模块配置 =====
     /// 是否在启动时自动开启分享服务
     #[serde(default)]
@@ -166,6 +170,7 @@ impl Default for Config {
             verify_hash: false,
             detect_renames: false,
             compiled_exclude: Vec::new(),
+            compiled_exclude_names: HashSet::new(),
             share_server_enabled: false,
             share_server_port: 0,
             share_save_dir: default_share_dir(),
@@ -192,12 +197,40 @@ impl Config {
         }
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("读取配置文件失败: {}", path.display()))?;
-        let config: Config = toml::from_str(&content)
+        let mut config: Config = toml::from_str(&content)
             .with_context(|| format!("解析配置文件失败: {}", path.display()))?;
+        // 编译 glob 排除模式，避免每次 is_excluded 调用都重新编译（M2）
+        config.compile_excludes();
         Ok(config)
     }
 
-    /// 将配置序列化为 TOML 并写入磁盘，确保父目录存在
+    /// 预编译 `exclude` glob 模式与 `exclude_names` 名称集合，加速 `is_excluded` 检查。
+    /// 对已编译的内容无影响（幂等）。无效模式会被跳过并记录到日志。
+    pub fn compile_excludes(&mut self) {
+        if self.compiled_exclude.is_empty() && !self.exclude.is_empty() {
+            let mut compiled = Vec::with_capacity(self.exclude.len());
+            for pattern in &self.exclude {
+                if let Ok(p) = glob::Pattern::new(pattern) {
+                    compiled.push(p);
+                } else {
+                    crate::logger::push_log(
+                        "WARN",
+                        &format!("无效的 glob 排除模式，已跳过: {pattern}"),
+                    );
+                }
+            }
+            self.compiled_exclude = compiled;
+        }
+        // 名称集合：去重后建 Hash，便于每个路径段 O(1) 命中判定
+        if self.compiled_exclude_names.is_empty() && !self.exclude_names.is_empty() {
+            self.compiled_exclude_names =
+                self.exclude_names.iter().cloned().collect::<HashSet<_>>();
+        }
+    }
+
+    /// 将配置序列化为 TOML 并写入磁盘，确保父目录存在。
+    ///
+    /// 采用临时文件 + 原子 rename 策略，防止写入过程中崩溃损坏配置（M3）。
     pub fn save(&self) -> Result<()> {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
@@ -205,8 +238,12 @@ impl Config {
                 .with_context(|| format!("创建配置目录失败: {}", parent.display()))?;
         }
         let toml = toml::to_string_pretty(self).context("序列化配置失败")?;
-        std::fs::write(&path, toml)
-            .with_context(|| format!("写入配置文件失败: {}", path.display()))?;
+        // 写入同目录临时文件后原子 rename，避免崩溃导致半截文件
+        let tmp_path = path.with_extension("toml.tmp");
+        std::fs::write(&tmp_path, &toml)
+            .with_context(|| format!("写入临时配置文件失败: {}", tmp_path.display()))?;
+        std::fs::rename(&tmp_path, &path)
+            .with_context(|| format!("原子替换配置文件失败: {}", path.display()))?;
         Ok(())
     }
 
@@ -228,7 +265,7 @@ impl Config {
         }
         #[cfg(target_os = "macos")]
         {
-            return PathBuf::from("/Volumes").join(target);
+            PathBuf::from("/Volumes").join(target)
         }
         #[cfg(target_os = "linux")]
         {
@@ -253,12 +290,20 @@ impl Config {
     /// 2. **glob 模式**：`exclude` 中的 glob 模式匹配路径 → 排除（高级用法）。
     /// 3. 兼容旧版本 `**/` 前缀的 glob 模式。
     pub fn is_excluded(&self, rel_path: &str) -> bool {
-        // 1) 按名称排除：检查路径中每个段是否在 exclude_names 中
-        if !self.exclude_names.is_empty() {
+        // 1) 按名称排除：检查路径中每个段是否命中名称集合。
+        //    compile_excludes 已将 exclude_names 预编译为 HashSet（O(1) 命中）；
+        //    若尚未预编译（懒加载路径），退回线性扫描。
+        let use_compiled = !self.compiled_exclude_names.is_empty();
+        if use_compiled || !self.exclude_names.is_empty() {
             for segment in Path::new(rel_path).components() {
                 if let std::path::Component::Normal(os) = segment {
                     let s = os.to_string_lossy();
-                    if self.exclude_names.iter().any(|n| n == &s) {
+                    let hit = if use_compiled {
+                        self.compiled_exclude_names.contains(s.as_ref())
+                    } else {
+                        self.exclude_names.iter().any(|n| n == &s)
+                    };
+                    if hit {
                         return true;
                     }
                 }

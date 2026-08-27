@@ -22,6 +22,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// 文件夹大小统计
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct FolderSize {
     pub path: PathBuf,
     pub size: u64,
@@ -156,7 +157,7 @@ pub fn scan_largest_folders(
     }
 
     // 按 size 降序排序，取前 top_n
-    folders.sort_by(|a, b| b.size.cmp(&a.size));
+    folders.sort_by_key(|a| std::cmp::Reverse(a.size));
     folders.truncate(top_n);
 
     Ok(folders)
@@ -243,7 +244,7 @@ pub fn scan_largest_files(
     }
 
     // 按 size 降序排序
-    top.sort_by(|a, b| b.size.cmp(&a.size));
+    top.sort_by_key(|a| std::cmp::Reverse(a.size));
 
     Ok(top)
 }
@@ -277,16 +278,20 @@ pub fn move_files(
         return stats;
     }
 
-    let mut files_scanned: u64 = 0;
     let mut bytes_scanned: u64 = 0;
     let mut last_progress = Instant::now();
 
-    for src in files {
+    for (files_scanned, src) in (0_u64..).zip(files.iter()) {
         // 每个文件开始前检查取消
         if cancel.is_cancelled() {
             stats.cancelled = true;
             break;
         }
+
+        // 提前读取源文件大小，用于进度上报。
+        // move 模式下复制成功后会删除源文件，删除后再读 metadata 会失败，
+        // 导致 bytes_scanned 不再累加、进度条停滞（P1）。
+        let src_size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
 
         // 计算目标路径，处理文件名冲突
         let dst = resolve_unique_path(dest_dir, src);
@@ -299,8 +304,11 @@ pub fn move_files(
                     stats.cancelled = true;
                     break;
                 }
-                // 验证目标存在后删除源文件
-                if dst.exists() {
+                // 验证目标文件可读且大小匹配后删除源文件（M6：避免 exists 与 remove 间 TOCTOU）
+                let dst_ok = std::fs::metadata(&dst)
+                    .map(|m| m.len() == src_size)
+                    .unwrap_or(false);
+                if dst_ok {
                     match std::fs::remove_file(src) {
                         Ok(()) => stats.moved += 1,
                         Err(e) => {
@@ -335,17 +343,14 @@ pub fn move_files(
         }
 
         // 进度上报
-        files_scanned += 1;
-        if let Ok(meta) = std::fs::metadata(src) {
-            bytes_scanned = bytes_scanned.saturating_add(meta.len());
-        }
+        bytes_scanned = bytes_scanned.saturating_add(src_size);
         if let Some(tx) = progress_tx {
             let now = Instant::now();
             if now.duration_since(last_progress) >= PROGRESS_INTERVAL {
                 last_progress = now;
                 let _ = tx.try_send(ScanProgress {
                     current_path: src.to_string_lossy().to_string(),
-                    files_scanned,
+                    files_scanned: files_scanned + 1,
                     bytes_scanned,
                 });
             }
@@ -574,7 +579,7 @@ mod tests {
         fs::write(&src_file, "new-content").unwrap();
 
         let cancel = SyncCancel::new();
-        let stats = move_files(&[src_file.clone()], &dest_dir, &cancel, None);
+        let stats = move_files(std::slice::from_ref(&src_file), &dest_dir, &cancel, None);
 
         assert_eq!(stats.moved, 1, "应移动 1 个文件");
         assert_eq!(stats.failed, 0, "不应有失败");

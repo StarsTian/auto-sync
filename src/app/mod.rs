@@ -76,6 +76,12 @@ enum ScheduledSyncState {
     Running,
 }
 
+/// 后台磁盘空间估算结果：(可达目标, 空间不足的目标列表)
+type DiskCheckResult = (
+    Vec<(String, PathBuf)>,
+    Vec<(String, PathBuf, u64, u64)>,
+);
+
 /// GUI 主应用，持有所有跨页面共享状态
 pub struct AutosyncApp {
     /// 当前配置
@@ -111,6 +117,10 @@ pub struct AutosyncApp {
     /// 空间检查待确认：已检测到目标空间不足，等待用户在 UI 中选择「仍然继续」或「取消」
     /// 每项：(目标名, 目标路径, 所需字节, 可用字节)
     pending_disk_check: Option<Vec<(String, PathBuf, u64, u64)>>,
+    /// 磁盘空间估算接收端：后台估算线程 -> 主线程，携带 (可达目标, 空间不足的目标列表)
+    disk_check_rx: Option<crossbeam_channel::Receiver<DiskCheckResult>>,
+    /// 是否正在后台估算磁盘空间（避免大目录 WalkDir 阻塞 GUI 线程）
+    disk_check_estimating: bool,
     /// 上次同步统计
     sync_stats: Option<SyncStats>,
     /// 上次同步时间
@@ -188,6 +198,8 @@ pub struct AutosyncApp {
     // 空间清理页状态
     /// 扫描路径输入
     space_scan_root: String,
+    /// quick_dir_stats 缓存：(路径, 结果, 上次计算时间)
+    space_quick_stats_cache: Option<(String, (u64, u64), std::time::Instant)>,
     /// 当前扫描类型（文件夹扫描 / 大文件钻取扫描）
     space_scan_kind: SpaceScanKind,
     /// 是否正在扫描
@@ -366,12 +378,48 @@ pub struct AutosyncApp {
     share_server_port: u16,
     /// 分享管理器
     share_manager: Option<crate::share::ShareManager>,
+    /// 下载统计管理器
+    share_stats: Option<crate::share::store::StatsManager>,
+    /// 下载统计缓存（UI 层缓存，避免每帧加锁）
+    share_stats_cache: Option<crate::share::store::ShareStats>,
     /// 本机 IP 地址列表（供生成链接）
     share_local_ips: Vec<String>,
     /// 选中的 IP 索引
     share_selected_ip: usize,
     /// 分享列表缓存（UI 层缓存，避免每帧加锁）
     share_list_cache: Vec<crate::share::ShareRecord>,
+    /// 分享列表搜索关键字
+    share_list_search: String,
+    /// 分享列表筛选（0=全部, 1=文件, 2=目录, 3=上传）
+    share_list_filter: u8,
+    /// 批量选中的 token 集合
+    share_selected_tokens: std::collections::HashSet<String>,
+    /// 正在编辑的分享 token（None 表示未在编辑）
+    share_editing_token: Option<String>,
+    /// 编辑表单：备注
+    share_edit_label: String,
+    /// 编辑表单：启用状态
+    share_edit_enabled: bool,
+    /// 编辑表单：新密码（留空且未勾选清除则不修改）
+    share_edit_password: String,
+    /// 编辑表单：是否清除密码
+    share_edit_clear_pwd: bool,
+    /// 编辑表单：是否修改密码（勾选后应用密码字段/清除）
+    share_edit_change_pwd: bool,
+    /// 编辑表单：过期预设
+    share_edit_expire: crate::share::store::ShareExpirePreset,
+    /// 编辑表单：是否修改过期时间
+    share_edit_change_expire: bool,
+    /// 编辑表单：下载次数上限（字符串，空=不限）
+    share_edit_max_dl: String,
+    /// 编辑表单：是否修改下载上限
+    share_edit_change_max_dl: bool,
+    /// 编辑表单：重新指向的新路径（留空=不修改）
+    share_edit_new_path: String,
+    /// 编辑表单：被编辑记录的类型 0=文件 1=目录 2=上传
+    share_edit_kind: u8,
+    /// 编辑表单：状态消息
+    share_edit_message: String,
     /// 创建分享表单：路径
     share_form_path: String,
     /// 创建分享表单：路径对应的大小缓存（U2：避免每帧同步扫描大目录卡 UI）
@@ -386,6 +434,8 @@ pub struct AutosyncApp {
     share_form_label: String,
     /// 创建分享表单：访问密码（空=无密码）
     share_form_password: String,
+    /// 创建分享表单：自定义短链接（空=随机生成）
+    share_form_custom_token: String,
     /// 创建分享表单：端口（启动服务时用）
     share_form_port: String,
     /// 最近生成的链接 token（用于突出展示）
@@ -621,6 +671,8 @@ impl AutosyncApp {
             sync_result_rx: None,
             sync_cancel: None,
             pending_disk_check: None,
+            disk_check_rx: None,
+            disk_check_estimating: false,
             sync_stats: None,
             last_sync_time: None,
             sync_current: String::new(),
@@ -641,6 +693,7 @@ impl AutosyncApp {
             log_buffer: Vec::new(),
             auto_scroll: true,
             space_scan_root,
+            space_quick_stats_cache: None,
             space_scan_kind: SpaceScanKind::Folders,
             space_scan_running: false,
             space_scan_progress_rx: None,
@@ -728,9 +781,27 @@ impl AutosyncApp {
             share_server_stop: None,
             share_server_port: 0,
             share_manager: None,
+            share_stats: None,
+            share_stats_cache: None,
             share_local_ips: crate::share::store::list_local_ipv4_addresses(),
             share_selected_ip: 0,
             share_list_cache: Vec::new(),
+            share_list_search: String::new(),
+            share_list_filter: 0,
+            share_selected_tokens: std::collections::HashSet::new(),
+            share_editing_token: None,
+            share_edit_label: String::new(),
+            share_edit_enabled: true,
+            share_edit_password: String::new(),
+            share_edit_clear_pwd: false,
+            share_edit_change_pwd: false,
+            share_edit_expire: crate::share::store::ShareExpirePreset::Never,
+            share_edit_change_expire: false,
+            share_edit_max_dl: String::new(),
+            share_edit_change_max_dl: false,
+            share_edit_new_path: String::new(),
+            share_edit_kind: 0,
+            share_edit_message: String::new(),
             share_form_path: String::new(),
             share_form_size_cache: None,
             share_form_kind: 0,
@@ -738,6 +809,7 @@ impl AutosyncApp {
             share_form_max_downloads: String::new(),
             share_form_label: String::new(),
             share_form_password: String::new(),
+            share_form_custom_token: String::new(),
             share_form_port,
             share_last_token: None,
             share_message: String::new(),
@@ -927,6 +999,10 @@ impl AutosyncApp {
             logger::push_log("WARN", "已有同步任务进行中，忽略新请求");
             return;
         }
+        if self.disk_check_estimating {
+            logger::push_log("WARN", "磁盘空间估算进行中，忽略新请求");
+            return;
+        }
         // 过滤出可达目标
         let reachable: Vec<(String, PathBuf)> = targets
             .iter()
@@ -953,51 +1029,78 @@ impl AutosyncApp {
             return;
         }
 
-        // 磁盘空间检查：对每个目标估算待同步字节数 + 查询可用空间
-        // 仅统计每个目标独立需要复制的字节（多目标会重复计算每个目标的需求）
+        // 磁盘空间检查：对每个目标估算待同步字节数 + 查询可用空间。
+        // 估算会遍历整个源树（WalkDir + 元数据），开销与文件数成正比，
+        // 放到后台线程执行，避免阻塞 GUI 线程造成界面卡顿/无响应。
         let config = self.config.clone();
-        let mut insufficient: Vec<(String, PathBuf, u64, u64)> = Vec::new();
-        let mut all_skippable = true; // 是否所有目标都空间充足或无法估算
-        for (name, target_path) in &reachable {
-            // 用一个临时 cancel 句柄让估算可中断
-            let cancel = SyncCancel::new();
-            let required = estimate_pending_bytes(&source, target_path, &config, &cancel);
-            match available_disk_space(target_path) {
-                Ok(available) => {
-                    if required > available {
-                        insufficient.push((name.clone(), target_path.clone(), required, available));
-                        all_skippable = false;
-                    } else if required > 0 {
+        let reachable_for_thread = reachable.clone();
+        let (dc_tx, dc_rx) = crossbeam_channel::bounded::<DiskCheckResult>(1);
+        self.disk_check_rx = Some(dc_rx);
+        self.disk_check_estimating = true;
+        logger::push_log("INFO", "正在后台估算磁盘空间…");
+        thread::spawn(move || {
+            let mut insufficient: Vec<(String, PathBuf, u64, u64)> = Vec::new();
+            let mut all_skippable = true; // 是否所有目标都空间充足或无法估算
+            for (name, target_path) in &reachable_for_thread {
+                // 用一个临时 cancel 句柄让估算可中断
+                let cancel = SyncCancel::new();
+                let required = estimate_pending_bytes(&source, target_path, &config, &cancel);
+                match available_disk_space(target_path) {
+                    Ok(available) => {
+                        if required > available {
+                            insufficient.push((
+                                name.clone(),
+                                target_path.clone(),
+                                required,
+                                available,
+                            ));
+                            all_skippable = false;
+                        } else if required > 0 {
+                            logger::push_log(
+                                "INFO",
+                                &format!(
+                                    "目标 {}：需要 {}，可用 {}（充足）",
+                                    name,
+                                    format_bytes(required),
+                                    format_bytes(available)
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => {
                         logger::push_log(
-                            "INFO",
-                            &format!(
-                                "目标 {}：需要 {}，可用 {}（充足）",
-                                name,
-                                format_bytes(required),
-                                format_bytes(available)
-                            ),
+                            "WARN",
+                            &format!("目标 {} 无法查询可用空间（{}），跳过空间检查", name, e),
                         );
                     }
                 }
-                Err(e) => {
-                    logger::push_log(
-                        "WARN",
-                        &format!("目标 {} 无法查询可用空间（{}），跳过空间检查", name, e),
-                    );
-                }
             }
-        }
+            let _ = all_skippable; // 当前未使用，保留以便未来按需扩展
+            let _ = dc_tx.send((reachable_for_thread, insufficient));
+        });
+    }
 
-        if !insufficient.is_empty() {
-            // 空间不足：保存待确认列表，UI 渲染时弹框让用户选择
-            self.pending_disk_check = Some(insufficient);
-            logger::push_log("WARN", "部分目标磁盘空间不足，等待用户确认");
+    /// 轮询后台磁盘空间估算结果：接收后触发空间不足确认框或直接启动同步。
+    fn poll_disk_check(&mut self) {
+        if !self.disk_check_estimating {
             return;
         }
-
-        // 空间充足或无法估算，直接启动同步
-        let _ = all_skippable; // 当前未使用，保留以便未来按需扩展
-        self.launch_sync_thread(reachable, false);
+        let rx = match &self.disk_check_rx {
+            Some(rx) => rx,
+            None => return,
+        };
+        if let Ok((reachable, insufficient)) = rx.try_recv() {
+            self.disk_check_estimating = false;
+            self.disk_check_rx = None;
+            if !insufficient.is_empty() {
+                // 空间不足：保存待确认列表，UI 渲染时弹框让用户选择
+                self.pending_disk_check = Some(insufficient);
+                logger::push_log("WARN", "部分目标磁盘空间不足，等待用户确认");
+                return;
+            }
+            // 空间充足或无法估算，直接启动同步
+            self.launch_sync_thread(reachable, false);
+        }
     }
 
     /// 用户在磁盘空间不足确认框中点击「仍然继续」后调用
@@ -2054,6 +2157,17 @@ impl AutosyncApp {
         }
 
         let manager = self.share_manager.clone().unwrap();
+        // 初始化统计管理器
+        if self.share_stats.is_none() {
+            let stats_path = crate::share::store::default_store_path()
+                .with_file_name("share_stats.json");
+            self.share_stats = Some(crate::share::store::StatsManager::load(stats_path));
+        }
+        // 刷新统计缓存
+        if let Some(stats_mgr) = &self.share_stats {
+            self.share_stats_cache = Some(stats_mgr.get_stats());
+        }
+        let stats = self.share_stats.clone().unwrap();
         let port: u16 = self.share_form_port.parse().unwrap_or(0);
         // 单文件上限用配置；单次请求总上限 = 单文件上限 × 4（允许批量上传，但防 OOM）
         let max_upload = self.config.share_max_upload_size;
@@ -2067,7 +2181,7 @@ impl AutosyncApp {
         std::thread::Builder::new()
             .name("share-server-start".to_string())
             .spawn(move || {
-                let result = crate::share::start_share_server(manager, port, max_upload, max_total);
+                let result = crate::share::start_share_server(manager, stats, port, max_upload, max_total);
                 let _ = start_tx.send(result.map_err(|e| e.to_string()));
             })
             .ok();
@@ -2115,6 +2229,10 @@ impl AutosyncApp {
         if let Some(mgr) = &self.share_manager {
             self.share_list_cache = mgr.list();
         }
+        // 同时刷新统计缓存
+        if let Some(stats_mgr) = &self.share_stats {
+            self.share_stats_cache = Some(stats_mgr.get_stats());
+        }
     }
 
     /// 创建分享
@@ -2148,7 +2266,9 @@ impl AutosyncApp {
                 crate::share::ShareKind::File {
                     path: path.clone(),
                     size,
-                    hash: String::new(),
+                    hash: crate::sync_engine::compute_xxh3(&path)
+                        .map(|h| format!("xxh3:{h:x}"))
+                        .unwrap_or_default(),
                 }
             }
             1 => {
@@ -2200,6 +2320,11 @@ impl AutosyncApp {
             max_downloads,
             self.share_form_label.clone(),
             password,
+            if self.share_form_custom_token.trim().is_empty() {
+                None
+            } else {
+                Some(self.share_form_custom_token.trim())
+            },
         ) {
             Ok(record) => {
                 self.share_last_token = Some(record.token.clone());
@@ -2253,6 +2378,165 @@ impl AutosyncApp {
                     logger::push_log("ERROR", &e.to_string());
                 }
             }
+        }
+    }
+
+    /// 打开编辑对话框，加载指定分享的当前属性到编辑表单
+    fn open_edit_share(&mut self, token: String) {
+        if let Some(record) = self
+            .share_list_cache
+            .iter()
+            .find(|r| r.token == token)
+            .cloned()
+        {
+            self.share_editing_token = Some(token);
+            self.share_edit_label = record.label.clone();
+            self.share_edit_enabled = record.enabled;
+            self.share_edit_password.clear();
+            self.share_edit_clear_pwd = false;
+            self.share_edit_change_pwd = false;
+            self.share_edit_expire = crate::share::store::ShareExpirePreset::Never;
+            self.share_edit_change_expire = false;
+            self.share_edit_max_dl = match record.max_downloads {
+                Some(n) => n.to_string(),
+                None => String::new(),
+            };
+            self.share_edit_change_max_dl = false;
+            self.share_edit_new_path.clear();
+            self.share_edit_kind = match record.kind {
+                crate::share::ShareKind::File { .. } => 0,
+                crate::share::ShareKind::Dir { .. } => 1,
+                crate::share::ShareKind::Upload { .. } => 2,
+            };
+            self.share_edit_message.clear();
+        }
+    }
+
+    /// 应用编辑表单的修改到分享记录
+    fn apply_edit_share(&mut self) {
+        let token = match self.share_editing_token.clone() {
+            Some(t) => t,
+            None => return,
+        };
+        let mgr = match self.share_manager.clone() {
+            Some(m) => m,
+            None => {
+                self.share_edit_message = "分享服务未启动".to_string();
+                return;
+            }
+        };
+
+        let mut edit = crate::share::store::ShareEdit {
+            label: Some(self.share_edit_label.clone()),
+            enabled: Some(self.share_edit_enabled),
+            ..Default::default()
+        };
+
+        if self.share_edit_change_pwd {
+            if self.share_edit_clear_pwd {
+                edit.password = Some(None);
+            } else if !self.share_edit_password.trim().is_empty() {
+                edit.password = Some(Some(self.share_edit_password.trim().to_string()));
+            }
+        }
+        if self.share_edit_change_expire {
+            edit.expires_at = Some(self.share_edit_expire.to_datetime());
+        }
+        if self.share_edit_change_max_dl {
+            let v = if self.share_edit_max_dl.trim().is_empty() {
+                None
+            } else {
+                self.share_edit_max_dl.trim().parse::<u64>().ok()
+            };
+            edit.max_downloads = Some(v);
+        }
+        if !self.share_edit_new_path.trim().is_empty() {
+            let p = std::path::PathBuf::from(self.share_edit_new_path.trim());
+            if !p.exists() {
+                self.share_edit_message = format!("路径不存在: {}", p.display());
+                return;
+            }
+            edit.new_path = Some(p);
+        }
+
+        match mgr.edit_share(&token, edit) {
+            Ok(()) => {
+                self.share_message = format!("已更新分享: {token}");
+                self.share_editing_token = None;
+                self.refresh_share_list();
+                logger::push_log("INFO", &format!("更新分享: {token}"));
+            }
+            Err(e) => {
+                self.share_edit_message = format!("更新失败: {e}");
+                logger::push_log("ERROR", &self.share_edit_message.clone());
+            }
+        }
+    }
+
+    /// 重新选择分享指向的目标路径（文件/目录）
+    fn pick_edit_path(&mut self) {
+        let picked = match self.share_edit_kind {
+            0 => rfd::FileDialog::new().pick_file(),
+            1 | 2 => rfd::FileDialog::new().pick_folder(),
+            _ => None,
+        };
+        if let Some(p) = picked {
+            self.share_edit_new_path = p.display().to_string();
+        }
+    }
+
+    /// 批量删除选中的分享
+    fn batch_delete_shares(&mut self) {
+        if self.share_selected_tokens.is_empty() {
+            self.share_message = "请先选择要删除的分享".to_string();
+            return;
+        }
+        if let Some(mgr) = &self.share_manager {
+            let tokens: Vec<String> = self.share_selected_tokens.iter().cloned().collect();
+            let n = mgr.batch_delete(&tokens);
+            self.share_message = format!("已删除 {} 个分享", n);
+            self.share_selected_tokens.clear();
+            self.refresh_share_list();
+            logger::push_log("INFO", &format!("批量删除 {} 个分享", n));
+        }
+    }
+
+    /// 批量禁用选中的分享
+    fn batch_disable_shares(&mut self) {
+        if self.share_selected_tokens.is_empty() {
+            self.share_message = "请先选择要禁用的分享".to_string();
+            return;
+        }
+        if let Some(mgr) = &self.share_manager {
+            let tokens: Vec<String> = self.share_selected_tokens.iter().cloned().collect();
+            let n = mgr.batch_set_enabled(&tokens, false);
+            self.share_message = format!("已禁用 {} 个分享", n);
+            self.refresh_share_list();
+            logger::push_log("INFO", &format!("批量禁用 {} 个分享", n));
+        }
+    }
+
+    /// 批量启用选中的分享
+    fn batch_enable_shares(&mut self) {
+        if self.share_selected_tokens.is_empty() {
+            self.share_message = "请先选择要启用的分享".to_string();
+            return;
+        }
+        if let Some(mgr) = &self.share_manager {
+            let tokens: Vec<String> = self.share_selected_tokens.iter().cloned().collect();
+            let n = mgr.batch_set_enabled(&tokens, true);
+            self.share_message = format!("已启用 {} 个分享", n);
+            self.refresh_share_list();
+            logger::push_log("INFO", &format!("批量启用 {} 个分享", n));
+        }
+    }
+
+    /// 切换全选/取消全选
+    fn toggle_select_all(&mut self) {
+        if self.share_selected_tokens.len() == self.share_list_cache.len() {
+            self.share_selected_tokens.clear();
+        } else {
+            self.share_selected_tokens = self.share_list_cache.iter().map(|r| r.token.clone()).collect();
         }
     }
 
@@ -2729,6 +3013,7 @@ impl eframe::App for AutosyncApp {
         self.maybe_refresh_volumes();
         self.handle_mount_events();
         self.poll_sync_progress();
+        self.poll_disk_check();
         self.poll_space_scan_progress();
         self.poll_space_move_progress();
         self.poll_transfer_progress();

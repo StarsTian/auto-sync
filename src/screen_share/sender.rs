@@ -76,6 +76,8 @@ struct PeerConn {
     video_sender: Arc<RTCRtpSender>,
     /// 对端设备名
     device_name: String,
+    /// RTCP 读取 task 的 JoinHandle，停止时 abort 以加速退出（H7）
+    rtcp_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 // ===== 启动入口 =====
@@ -190,6 +192,7 @@ pub fn start_sender(
 /// - 视频帧（BGRA → VP8 编码 → write_sample）
 /// - 音频帧（PCM → Opus 编码 → write_sample）
 /// - 聊天消息（广播到所有 DataChannel）
+#[allow(clippy::too_many_arguments)]
 async fn run_sender(
     device_name: String,
     fps: u32,
@@ -237,12 +240,21 @@ async fn run_sender(
     // 屏幕捕获：bounded(1) 通道，满时丢帧保证实时性
     // capturer 在 start_sender() 中提前创建，失败时不启动信令服务器和 mDNS
     let (frame_tx, frame_rx) = crossbeam_channel::bounded::<Frame>(1);
-    let capture_handle = start_capture_thread(capturer, cancel.clone(), frame_tx)?;
+    let capture_handle = start_capture_thread(
+        capturer,
+        cancel.clone(),
+        frame_tx,
+        event_tx.clone(),
+    )?;
 
     // 音频捕获：bounded(4) 通道
     // 音频捕获失败时需清理已启动的屏幕捕获线程，避免资源泄漏
     let (audio_tx, audio_rx) = crossbeam_channel::bounded::<AudioFrame>(4);
-    let audio_handle = match start_audio_capture(cancel.clone(), audio_tx) {
+    let audio_handle = match start_audio_capture(
+        cancel.clone(),
+        audio_tx,
+        event_tx.clone(),
+    ) {
         Ok(h) => h,
         Err(e) => {
             cancel.cancel();
@@ -257,7 +269,16 @@ async fn run_sender(
     let mut video_encoder: Option<Vp8Encoder> = None;
 
     // 音频编码器：固定 48kHz 立体声（与 cpal 默认配置匹配）
-    let mut audio_encoder = OpusAudioEncoder::new(48_000, 2)?;
+    // 失败时必须清理已启动的捕获/音频线程，否则会泄漏屏幕与音频输入设备
+    let mut audio_encoder = match OpusAudioEncoder::new(48_000, 2) {
+        Ok(enc) => enc,
+        Err(e) => {
+            cancel.cancel();
+            let _ = capture_handle.join();
+            let _ = audio_handle.join();
+            return Err(e);
+        }
+    };
 
     // ===== 对端管理 =====
 
@@ -271,7 +292,15 @@ async fn run_sender(
 
     // 帧间隔（用于 Sample.duration 与编码时间戳推算）
     // capture.rs 中有同名私有函数，此处直接内联计算
-    let frame_interval = Duration::from_millis(if fps == 0 { 33 } else { (1000 / fps).max(1) as u64 });
+    let frame_interval = Duration::from_millis(
+        1000u64.checked_div(fps as u64).filter(|&v| v > 0).unwrap_or(33),
+    );
+
+    // 发送方统计：每秒汇总一次 fps/码率/观众数并推送给主线程
+    // （此前发送方从不发 Stats，导致 UI 的"投屏统计"面板始终显示 0）
+    let mut stat_last_time = std::time::Instant::now();
+    let mut stat_frames: u64 = 0;
+    let mut stat_bytes: u64 = 0;
 
     crate::logger::push_log("INFO", "投屏发送方已启动，等待观众连接...");
 
@@ -307,6 +336,7 @@ async fn run_sender(
                         &signal_sender,
                         &device_name,
                         &pli_tx,
+                        &cancel,
                     )
                     .await;
                 }
@@ -353,6 +383,10 @@ async fn run_sender(
                             match enc.encode(&frame.data) {
                                 Ok(encoded_frames) => {
                                     for ef in encoded_frames {
+                                        // 统计：累计帧数与字节数（每秒上报一次）
+                                        stat_frames += 1;
+                                        stat_bytes += ef.data.len() as u64;
+
                                         let sample = Sample {
                                             // Vec<u8> → bytes::Bytes（通过 Into 隐式转换）
                                             data: ef.data.into(),
@@ -375,6 +409,25 @@ async fn run_sender(
                                 }
                             }
                         }
+                    }
+
+                    // ----- 发送方统计上报（每秒一次）-----
+                    if stat_last_time.elapsed() >= Duration::from_secs(1) {
+                        let elapsed_secs =
+                            stat_last_time.elapsed().as_secs_f64().max(0.001);
+                        let fps = (stat_frames as f64 / elapsed_secs) as u32;
+                        // 用 f64 除法避免 elapsed_secs as u64 截断导致码率偏差
+                        let bitrate_kbps =
+                            (stat_bytes as f64 * 8.0 / 1000.0 / elapsed_secs) as u32;
+                        let viewers = peers.lock().await.len() as u32;
+                        let _ = event_tx.try_send(ScreenShareEvent::Stats {
+                            fps,
+                            bitrate_kbps,
+                            viewers,
+                        });
+                        stat_frames = 0;
+                        stat_bytes = 0;
+                        stat_last_time = std::time::Instant::now();
                     }
                 }
 
@@ -411,8 +464,14 @@ async fn run_sender(
 
     // ===== 清理：关闭所有 PeerConnection =====
     let mut peers_guard = peers.lock().await;
-    for (sid, peer) in peers_guard.drain() {
+    for (sid, mut peer) in peers_guard.drain() {
+        // 先取走 RTCP handle，再 close pc（close 后 read_rtcp 会返回错误，task 退出）
+        let rtcp_handle = peer.rtcp_handle.take();
         let _ = peer.pc.close().await;
+        // abort RTCP task 以加速退出（H7），避免 runtime drop 时延迟
+        if let Some(h) = rtcp_handle {
+            h.abort();
+        }
         crate::logger::push_log("INFO", &format!("已关闭对端连接: {sid}"));
     }
     drop(peers_guard);
@@ -438,6 +497,7 @@ async fn run_sender(
 /// - Signal(Bye)：移除对端
 /// - Signal(Chat)：信令兜底聊天
 /// - PeerDisconnected：移除对端
+#[allow(clippy::too_many_arguments)]
 async fn handle_signaling_event(
     ev: SignalingEvent,
     video_track: &Arc<TrackLocalStaticSample>,
@@ -447,6 +507,7 @@ async fn handle_signaling_event(
     signal_sender: &SignalingSender,
     sender_device: &str,
     pli_tx: &crossbeam_channel::Sender<()>,
+    cancel: &SyncCancel,
 ) {
     match ev {
         // 新对端连接（接收方发送 Hello 后，信令服务器推送此事件）
@@ -471,6 +532,7 @@ async fn handle_signaling_event(
                 signal_sender,
                 event_tx,
                 pli_tx.clone(),
+                cancel.clone(),
             )
             .await
             {
@@ -593,7 +655,8 @@ async fn handle_signaling_event(
 
                 // 信令通道兜底聊天（DataChannel 未建立时通过 TCP 传递）
                 ScreenSignal::Chat { text, from, timestamp: _timestamp } => {
-                    let msg = ChatMessage::new_with_timestamp(text, from, _timestamp);
+                    // 忽略对端时间戳，使用本地时间防止伪造（#6）
+                    let msg = ChatMessage::new(text, from);
                     let _ = event_tx.try_send(ScreenShareEvent::ChatReceived(msg));
                 }
 
@@ -632,6 +695,7 @@ async fn handle_signaling_event(
 /// 5. 添加共享的视频和音频轨道
 /// 6. 创建聊天 DataChannel
 /// 7. 注册回调：on_ice_candidate / on_peer_connection_state_change
+#[allow(clippy::too_many_arguments)]
 async fn create_peer_connection(
     video_track: &Arc<TrackLocalStaticSample>,
     audio_track: &Arc<TrackLocalStaticSample>,
@@ -641,6 +705,7 @@ async fn create_peer_connection(
     signal_sender: &SignalingSender,
     event_tx: &crossbeam_channel::Sender<ScreenShareEvent>,
     pli_tx: crossbeam_channel::Sender<()>,
+    cancel: SyncCancel,
 ) -> Result<PeerConn> {
     // --- MediaEngine：注册默认编解码器 ---
     let mut m = MediaEngine::default();
@@ -776,8 +841,12 @@ async fn create_peer_connection(
                     let sid_clone = sid.clone();
                     tokio::spawn(async move {
                         let removed = peers_clone.lock().await.remove(&sid_clone);
-                        if let Some(peer) = removed {
+                        if let Some(mut peer) = removed {
+                            let rtcp_handle = peer.rtcp_handle.take();
                             let _ = peer.pc.close().await;
+                            if let Some(h) = rtcp_handle {
+                                h.abort();
+                            }
                             crate::logger::push_log(
                                 "INFO",
                                 &format!("Failed 状态已清理对端: {sid_clone}"),
@@ -796,27 +865,43 @@ async fn create_peer_connection(
     }));
 
     // --- spawn RTCP 读取 task：监听对端 PLI 请求 ---
-    // 收到 PLI 时通过通道通知编码循环调用 force_keyframe()，实现快速关键帧恢复
+    // 收到 PLI 时通过通道通知编码循环调用 force_keyframe()，实现快速关键帧恢复。
+    // 同时监听 cancel 标志，确保发送方停止或对端移除时 task 能及时退出，
+    // 不依赖 webrtc-rs 在 pc.close() 后 read_rtcp 是否返回错误。
     let pli_tx_for_rtcp = pli_tx.clone();
     let sid_for_rtcp = stream_id.clone();
     let video_sender_for_rtcp = Arc::clone(&video_sender);
-    tokio::spawn(async move {
+    let cancel_for_rtcp = cancel.clone();
+    let rtcp_handle = tokio::spawn(async move {
         loop {
-            match video_sender_for_rtcp.read_rtcp().await {
-                Ok((packets, _)) => {
-                    for pkt in &packets {
-                        if pkt.as_any().downcast_ref::<PictureLossIndication>().is_some() {
-                            let _ = pli_tx_for_rtcp.try_send(());
-                            break; // 一批 RTCP 包中只需通知一次
+            // cancel 检查：发送方停止时立即退出
+            if cancel_for_rtcp.is_cancelled() {
+                break;
+            }
+            // 用 select! 让 read_rtcp 与超时竞争，超时后回到顶部重新检查 cancel，
+            // 避免对端移除后 read_rtcp 永久阻塞导致 task 泄漏
+            tokio::select! {
+                result = video_sender_for_rtcp.read_rtcp() => {
+                    match result {
+                        Ok((packets, _)) => {
+                            for pkt in &packets {
+                                if pkt.as_any().downcast_ref::<PictureLossIndication>().is_some() {
+                                    let _ = pli_tx_for_rtcp.try_send(());
+                                    break; // 一批 RTCP 包中只需通知一次
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            crate::logger::push_log(
+                                "DEBUG",
+                                &format!("RTCP 读取结束，对端可能已断开: {sid_for_rtcp}"),
+                            );
+                            break;
                         }
                     }
                 }
-                Err(_) => {
-                    crate::logger::push_log(
-                        "DEBUG",
-                        &format!("RTCP 读取结束，对端可能已断开: {sid_for_rtcp}"),
-                    );
-                    break;
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                    // 超时后回到循环顶部重新检查 cancel
                 }
             }
         }
@@ -827,6 +912,7 @@ async fn create_peer_connection(
         chat_channel: Some(chat_dc),
         video_sender,
         device_name,
+        rtcp_handle: Some(rtcp_handle),
     })
 }
 

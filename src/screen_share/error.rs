@@ -6,6 +6,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+#[allow(dead_code)]
 pub enum ScreenShareError {
     #[error("IO 错误: {0}")]
     Io(#[from] std::io::Error),

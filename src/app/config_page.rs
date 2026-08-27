@@ -223,6 +223,53 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
             theme::TEXT_MUTED,
             egui::RichText::new("启用后将按设定间隔自动执行同步，无需手动操作").size(11.0),
         );
+        if app.config.scheduled_sync_enabled {
+            ui.add_space(theme::SP_XS);
+            if ui.button("立即执行一次定时同步").clicked() {
+                let targets: Vec<String> = app.config.targets.clone();
+                if !targets.is_empty() {
+                    app.start_sync(targets);
+                }
+            }
+        }
+    });
+
+    ui.add_space(theme::SP_MD);
+
+    // === 分享模块配置卡片 ===
+    ui_helpers::card_with_header(ui, "链接分享", theme::ACCENT, |ui| {
+        egui::Grid::new("config_share_form")
+            .num_columns(2)
+            .spacing(theme::GRID_SPACING)
+            .show(ui, |ui| {
+                ui.colored_label(theme::TEXT_SECONDARY, "上传保存目录");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.form_share_save_dir)
+                            .desired_width(320.0)
+                            .hint_text("上传收件箱默认保存目录"),
+                    );
+                    if ui.button("浏览…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                            app.form_share_save_dir = p.display().to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.colored_label(theme::TEXT_SECONDARY, "单文件上限(MB)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.form_share_max_upload_mb)
+                        .desired_width(120.0)
+                        .hint_text("默认 10240 (10GB)"),
+                );
+                ui.end_row();
+            });
+        ui.add_space(theme::SP_XS);
+        ui.colored_label(
+            theme::TEXT_MUTED,
+            egui::RichText::new("上传收件箱保存目录与单文件大小上限，影响链接分享模块的上传功能").size(11.0),
+        );
     });
 
     ui.add_space(theme::SP_MD);
@@ -290,6 +337,10 @@ pub fn render(ui: &mut egui::Ui, app: &mut AutosyncApp) {
             app.form_parallel_workers = d.parallel_workers;
             app.form_verify_hash = d.verify_hash;
             app.form_detect_renames = d.detect_renames;
+            app.form_scheduled_sync_enabled = d.scheduled_sync_enabled;
+            app.form_scheduled_sync_interval_min = d.scheduled_sync_interval_min;
+            app.form_share_save_dir = d.share_save_dir.clone();
+            app.form_share_max_upload_mb = (d.share_max_upload_size / (1024 * 1024)).to_string();
             app.form_message = "已恢复为默认值（未保存）".to_string();
         }
         // 保存反馈视觉区分：成功绿、失败/无效红、其他提示琥珀
@@ -357,18 +408,21 @@ fn build_config_from_form(app: &AutosyncApp) -> anyhow::Result<Config> {
         verify_hash: app.form_verify_hash,
         detect_renames: app.form_detect_renames,
         compiled_exclude: Vec::new(),
+        compiled_exclude_names: Default::default(),
         share_server_enabled: app.config.share_server_enabled,
         share_server_port: app.config.share_server_port,
-        share_save_dir: app.config.share_save_dir.clone(),
-        share_max_upload_size: app.config.share_max_upload_size,
+        share_save_dir: {
+            let d = app.form_share_save_dir.trim().to_string();
+            if d.is_empty() { app.config.share_save_dir.clone() } else { d }
+        },
+        share_max_upload_size: {
+            let mb: u64 = app.form_share_max_upload_mb.trim().parse().unwrap_or(10240);
+            mb.saturating_mul(1024 * 1024)
+        },
         scheduled_sync_enabled: app.form_scheduled_sync_enabled,
         scheduled_sync_interval_min: app.form_scheduled_sync_interval_min,
     };
-    // 预编译 glob exclude 规则
-    cfg.compiled_exclude = cfg
-        .exclude
-        .iter()
-        .filter_map(|p| glob::Pattern::new(p).ok())
-        .collect();
+    // 预编译 glob 排除规则与按名称排除集合（O(1) 命中）
+    cfg.compile_excludes();
     Ok(cfg)
 }

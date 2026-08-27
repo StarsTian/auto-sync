@@ -13,6 +13,7 @@
 
 use std::sync::{Arc, Mutex as StdMutex};
 use std::thread;
+use std::time::Duration;
 
 use tokio::sync::oneshot;
 
@@ -28,7 +29,10 @@ use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::sdp_type::RTCSdpType;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
 use webrtc::rtp_transceiver::rtp_receiver::RTCRtpReceiver;
+use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
+use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
 use webrtc::rtp_transceiver::RTCRtpTransceiver;
 use webrtc::track::track_remote::TrackRemote;
 
@@ -142,6 +146,7 @@ pub fn start_receiver(
 }
 
 /// 接收方主逻辑
+#[allow(clippy::too_many_arguments)]
 async fn run_receiver(
     sender_addr: String,
     sender_port: u16,
@@ -221,6 +226,7 @@ async fn run_receiver(
 /// 接收方主逻辑（PeerConnection 创建后部分）
 ///
 /// 此函数在 pc 创建后调用，所有 `?` 错误返回都由调用方统一 close pc。
+#[allow(clippy::too_many_arguments)]
 async fn run_receiver_with_pc(
     pc: &Arc<RTCPeerConnection>,
     mut signal_reader: tokio::net::tcp::OwnedReadHalf,
@@ -281,22 +287,31 @@ async fn run_receiver_with_pc(
     }));
 
     // ===== 4. 注册 on_track 回调（视频/音频轨到达时启动解码 task）=====
+    // 收集 track task 的 JoinHandle，停止时等待它们退出（H5）
+    let track_tasks: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let latest_frame_clone = latest_frame.clone();
     let event_tx_track = event_tx.clone();
     let pc_for_track = pc.clone();
+    let cancel_for_track = cancel.clone();
+    let track_tasks_for_cb = track_tasks.clone();
     pc.on_track(Box::new(move |track: Arc<TrackRemote>, _receiver: Arc<RTCRtpReceiver>, _transceiver: Arc<RTCRtpTransceiver>| {
         let lf = latest_frame_clone.clone();
         let etx = event_tx_track.clone();
         let pc = pc_for_track.clone();
+        let cancel = cancel_for_track.clone();
+        let tasks = track_tasks_for_cb.clone();
         let codec = track.codec();
         let mime = codec.capability.mime_type.clone();
         Box::pin(async move {
             if mime.starts_with("video/") {
                 crate::logger::push_log("INFO", &format!("收到视频轨: {}", mime));
-                tokio::spawn(handle_video_track(track, lf, etx, pc));
+                let h = tokio::spawn(handle_video_track(track, lf, etx, pc, cancel));
+                tasks.lock().await.push(h);
             } else if mime.starts_with("audio/") {
                 crate::logger::push_log("INFO", &format!("收到音频轨: {}", mime));
-                tokio::spawn(handle_audio_track(track, etx));
+                let h = tokio::spawn(handle_audio_track(track, etx, cancel));
+                tasks.lock().await.push(h);
             }
         })
     }));
@@ -369,7 +384,22 @@ async fn run_receiver_with_pc(
         })
     }));
 
-    // ===== 7. 创建 SDP Offer 并发送给发送方 =====
+    // ===== 7. 添加 recvonly transceiver 并创建 SDP Offer =====
+    // 接收方不添加 TrackLocal（纯接收），若不显式声明 transceiver，
+    // create_offer 生成的 SDP 中不会包含视频/音频 m-line，
+    // 发送方 set_remote_description 会因无法匹配 TrackLocal 而失败，立即发 Bye 断开。
+    // 显式添加 recvonly 的 video/audio transceiver，确保 Offer 包含媒体行。
+    let recvonly_init = || RTCRtpTransceiverInit {
+        direction: RTCRtpTransceiverDirection::Recvonly,
+        send_encodings: Vec::new(),
+    };
+    pc.add_transceiver_from_kind(RTPCodecType::Video, Some(recvonly_init()))
+        .await
+        .map_err(|e| ScreenShareError::WebRTC(format!("添加视频 transceiver 失败: {e}")))?;
+    pc.add_transceiver_from_kind(RTPCodecType::Audio, Some(recvonly_init()))
+        .await
+        .map_err(|e| ScreenShareError::WebRTC(format!("添加音频 transceiver 失败: {e}")))?;
+
     let offer = pc
         .create_offer(None)
         .await
@@ -397,11 +427,49 @@ async fn run_receiver_with_pc(
     }
 
     // ===== 8. 等待 Answer 并设置远端描述 =====
-    // 同时监听信令消息（Answer / ICE 候选）和停止信号
+    // 同时监听信令消息（Answer / ICE 候选）和停止信号。
+    //
+    // 注意：信令 TCP 断开（Io 错误）不一定意味着 WebRTC 媒体连接断开
+    // （发送方进程崩溃 / 网络抖动都可能断信令但 media 仍在重连）。
+    // 因此信令断开时不立即退出，转而只监听 stop/cancel，
+    // 由 PeerConnection 状态回调（Disconnected/Failed/Closed）触发真正的退出。
+    let mut signal_dead = false;
+    // 记录进入 signal_dead 模式的时间，用于总超时退出（H4）
+    let mut signal_dead_since: Option<std::time::Instant> = None;
     loop {
         if cancel.is_cancelled() {
             crate::logger::push_log("INFO", "接收方收到取消信号，退出");
             break;
+        }
+
+        if signal_dead {
+            // 信令已断开：不再读信令，只等 stop/cancel 或 PeerConnection 状态回调
+            // 推送的 Disconnected 事件（主线程会据此调用 disconnect_screen_receiver）。
+            // 加入总超时（30 秒），避免对端静默丢失时无限期挂起（H4）
+            let elapsed = signal_dead_since
+                .map(|t| t.elapsed())
+                .unwrap_or_default();
+            if elapsed >= Duration::from_secs(30) {
+                crate::logger::push_log(
+                    "WARN",
+                    "信令断开超过 30 秒且 WebRTC 未恢复，退出接收方",
+                );
+                let _ = event_tx.try_send(ScreenShareEvent::Error(
+                    "信令断开超时，连接已断开".to_string(),
+                ));
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => {
+                    crate::logger::push_log("INFO", "接收方收到停止信号，退出");
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                    // 定期检查 cancel（外层也已检查），避免空转
+                }
+            }
+            continue;
         }
 
         tokio::select! {
@@ -418,10 +486,13 @@ async fn run_receiver_with_pc(
                             answer.sdp_type = RTCSdpType::Answer;
                             answer.sdp = sdp;
                             if let Err(e) = pc.set_remote_description(answer).await {
-                                crate::logger::push_log(
-                                    "WARN",
-                                    &format!("设置远端描述失败: {e}"),
-                                );
+                                let msg = format!("设置远端描述失败: {e}");
+                                crate::logger::push_log("WARN", &msg);
+                                let _ = event_tx
+                                    .try_send(ScreenShareEvent::Error(msg));
+                                // SDP 失败后 PeerConnection 无法进入 Connected，
+                                // 继续等待只会永久挂起，主动退出（H3）
+                                break;
                             }
                         }
                         ScreenSignal::IceCandidate { candidate } => {
@@ -446,7 +517,8 @@ async fn run_receiver_with_pc(
                             }
                         }
                         ScreenSignal::Chat { text, from, timestamp: _timestamp } => {
-                            let msg = ChatMessage::new_with_timestamp(text, from, _timestamp);
+                            // 忽略对端时间戳，使用本地时间防止伪造（#6）
+                            let msg = ChatMessage::new(text, from);
                             let _ = event_tx.try_send(ScreenShareEvent::ChatReceived(msg));
                         }
                         ScreenSignal::Bye => {
@@ -462,13 +534,23 @@ async fn run_receiver_with_pc(
                         }
                     },
                     Err(ScreenShareError::Io(_)) => {
-                        crate::logger::push_log("INFO", "信令连接断开");
-                        // 信令断开不一定意味着 WebRTC 断开，继续等待
-                        break;
+                        crate::logger::push_log(
+                            "INFO",
+                            "信令连接断开，WebRTC 媒体连接可能仍存活，保持等待",
+                        );
+                        // 不立即退出：转入 signal_dead 模式，由 PC 状态回调决定最终退出
+                        if !signal_dead {
+                            signal_dead_since = Some(std::time::Instant::now());
+                        }
+                        signal_dead = true;
                     }
                     Err(e) => {
                         crate::logger::push_log("WARN", &format!("读取信令失败: {e}"));
-                        break;
+                        // 其它错误同样不立即断 WebRTC，转入等待模式
+                        if !signal_dead {
+                            signal_dead_since = Some(std::time::Instant::now());
+                        }
+                        signal_dead = true;
                     }
                 }
             }
@@ -476,6 +558,11 @@ async fn run_receiver_with_pc(
     }
 
     // pc.close() 由调用方 run_receiver 统一执行
+    // 等待视频/音频 task 退出（pc.close 后 track.read 返回错误，task 应很快退出）
+    let mut tasks = track_tasks.lock().await;
+    for h in tasks.drain(..) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
     Ok(())
 }
 
@@ -488,6 +575,7 @@ async fn handle_video_track(
     latest_frame: Arc<StdMutex<Option<Arc<VideoFrame>>>>,
     event_tx: crossbeam_channel::Sender<ScreenShareEvent>,
     pc: Arc<RTCPeerConnection>,
+    cancel: SyncCancel,
 ) {
     let ssrc = track.ssrc();
 
@@ -514,7 +602,20 @@ async fn handle_video_track(
     let mut last_pli_time = std::time::Instant::now();
 
     loop {
-        match track.read(&mut buf).await {
+        // cancel 检查：接收方停止时立即退出，避免依赖 track.read 在 pc.close 后返回错误
+        if cancel.is_cancelled() {
+            crate::logger::push_log("INFO", "视频轨处理收到取消信号，退出");
+            break;
+        }
+        // 用 select! 让 track.read 与超时竞争，超时后回到顶部重新检查 cancel
+        let read_result = tokio::select! {
+            r = track.read(&mut buf) => r,
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                // 超时：回到循环顶部检查 cancel
+                continue;
+            }
+        };
+        match read_result {
             Ok((packet, _)) => {
                 if packet.payload.is_empty() {
                     continue;
@@ -543,11 +644,9 @@ async fn handle_video_track(
                             if let Ok(mut guard) = latest_frame.lock() {
                                 *guard = Some(Arc::new(video_frame));
                             }
-                            // 通知 UI 拉取新帧
-                            let _ = event_tx.try_send(ScreenShareEvent::FrameReady {
-                                width: frame.width,
-                                height: frame.height,
-                            });
+                            // 不再每帧推送 FrameReady 事件：
+                            // UI 每帧渲染时直接从 latest_frame 拉取，高频事件(30/秒)
+                            // 只会增加 crossbeam 开销而无人消费（#8）。
                         }
                         consecutive_decode_errors = 0;
                     }
@@ -571,10 +670,13 @@ async fn handle_video_track(
                     }
                 }
 
-                // 每秒上报统计
+                // 每秒上报统计（按实际经过时间换算，与发送方口径一致）
                 if last_stat_time.elapsed() >= std::time::Duration::from_secs(1) {
-                    let fps = frames_since_stat;
-                    let bitrate_kbps = (bytes_since_stat * 8 / 1000) as u32;
+                    let elapsed_secs =
+                        last_stat_time.elapsed().as_secs_f64().max(0.001);
+                    let fps = (frames_since_stat as f64 / elapsed_secs) as u32;
+                    let bitrate_kbps =
+                        (bytes_since_stat as f64 * 8.0 / 1000.0 / elapsed_secs) as u32;
                     let _ = event_tx.try_send(ScreenShareEvent::Stats {
                         fps,
                         bitrate_kbps,
@@ -612,6 +714,7 @@ async fn send_pli(pc: &Arc<RTCPeerConnection>, media_ssrc: u32) {
 async fn handle_audio_track(
     track: Arc<TrackRemote>,
     _event_tx: crossbeam_channel::Sender<ScreenShareEvent>,
+    cancel: SyncCancel,
 ) {
     let mut player = match super::audio_decoder::AudioPlayer::new() {
         Ok(p) => p,
@@ -624,7 +727,19 @@ async fn handle_audio_track(
     let mut buf = vec![0u8; 1024 * 64]; // 64KB 接收缓冲
 
     loop {
-        match track.read(&mut buf).await {
+        // cancel 检查：接收方停止时立即退出
+        if cancel.is_cancelled() {
+            crate::logger::push_log("INFO", "音频轨处理收到取消信号，退出");
+            break;
+        }
+        // 用 select! 让 track.read 与超时竞争，超时后回到顶部重新检查 cancel
+        let read_result = tokio::select! {
+            r = track.read(&mut buf) => r,
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                continue;
+            }
+        };
+        match read_result {
             Ok((packet, _)) => {
                 if packet.payload.is_empty() {
                     // 空载荷：执行 PLC（丢包补偿）
@@ -649,28 +764,72 @@ async fn handle_audio_track(
 ///   Y  = 0.299R + 0.587G + 0.114B
 ///   Cb = -0.169R - 0.331G + 0.500B
 ///   Cr = 0.500R - 0.419G - 0.081B
-// TODO: 逐像素 BT.601 转换在高分辨率下可能成为瓶颈，
-// 后续可考虑使用 yuv crate 或 rayon 并行迭代器优化。
+///
+/// 性能：BT.601 系数对每个 (u, v) 采样是常量，预先计算成 256 项查找表，
+/// 逐像素只需 3 次表查 + 1 次加法 + 1 次 clamp，消除高分辨率下的乘除法瓶颈。
+/// BT.601 定点贡献查找表（U/V 采样值 0..255 → 对 R/G/B 的贡献，1024 缩放）。
+/// 纯常量，在编译期一次性计算，避免每帧重建（O(1) 预计算）。
+const TBL_V_R: [i32; 256] = {
+    let mut t = [0i32; 256];
+    let mut s = 0usize;
+    while s < 256 {
+        t[s] = 1436 * (s as i32 - 128) / 1024;
+        s += 1;
+    }
+    t
+};
+const TBL_U_G: [i32; 256] = {
+    let mut t = [0i32; 256];
+    let mut s = 0usize;
+    while s < 256 {
+        t[s] = -352 * (s as i32 - 128) / 1024;
+        s += 1;
+    }
+    t
+};
+const TBL_V_G: [i32; 256] = {
+    let mut t = [0i32; 256];
+    let mut s = 0usize;
+    while s < 256 {
+        t[s] = -731 * (s as i32 - 128) / 1024;
+        s += 1;
+    }
+    t
+};
+const TBL_U_B: [i32; 256] = {
+    let mut t = [0i32; 256];
+    let mut s = 0usize;
+    while s < 256 {
+        t[s] = 1815 * (s as i32 - 128) / 1024;
+        s += 1;
+    }
+    t
+};
+
 fn i420_to_rgba(y: &[u8], u: &[u8], v: &[u8], width: usize, height: usize) -> Vec<u8> {
     let mut rgba = vec![0u8; width * height * 4];
     let y_stride = width;
     let uv_stride = width / 2;
+    let uv_rows = (height / 2).max(1);
 
     for j in 0..height {
+        let y_base = j * y_stride;
+        // 奇数尺寸时 j/2 可能超出 uv 行范围导致越界，clamp 到有效区间（N1）
+        let uv_y = (j / 2).min(uv_rows - 1);
+        let uv_row = uv_y * uv_stride;
+        let row_base = j * width * 4;
         for i in 0..width {
-            let y_val = y[j * y_stride + i] as i32;
-            // 奇数尺寸时 i/2 可能超出 uv_stride 范围导致越界，clamp 到有效区间（N1）
+            let y_val = y[y_base + i] as i32;
             let uv_x = (i / 2).min(uv_stride.saturating_sub(1));
-            let uv_y = (j / 2).min((height / 2).saturating_sub(1));
-            let u_val = u[uv_y * uv_stride + uv_x] as i32 - 128;
-            let v_val = v[uv_y * uv_stride + uv_x] as i32 - 128;
+            let uv_idx = uv_row + uv_x;
+            let u_s = u[uv_idx] as usize;
+            let v_s = v[uv_idx] as usize;
 
-            // BT.601 转换公式（定点运算）
-            let r = (y_val + 1436 * v_val / 1024).clamp(0, 255) as u8;
-            let g = (y_val - (352 * u_val + 731 * v_val) / 1024).clamp(0, 255) as u8;
-            let b = (y_val + 1815 * u_val / 1024).clamp(0, 255) as u8;
+            let r = (y_val + TBL_V_R[v_s]).clamp(0, 255) as u8;
+            let g = (y_val + TBL_U_G[u_s] + TBL_V_G[v_s]).clamp(0, 255) as u8;
+            let b = (y_val + TBL_U_B[u_s]).clamp(0, 255) as u8;
 
-            let idx = (j * width + i) * 4;
+            let idx = row_base + i * 4;
             rgba[idx] = r;
             rgba[idx + 1] = g;
             rgba[idx + 2] = b;

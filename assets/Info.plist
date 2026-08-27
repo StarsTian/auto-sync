@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>AutoSync 需要访问麦克风以捕获系统音频，用于屏幕投屏时的音频同步。</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>AutoSync 需要屏幕录制权限以捕获屏幕画面，用于局域网屏幕投屏。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>AutoSync 使用本地网络进行设备发现和文件传输，以及屏幕投屏的 P2P 连接。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_autosync._tcp.local.</string>
+		<string>_autosync-screen._tcp.local.</string>
+	</array>
+</dict>
+</plist>

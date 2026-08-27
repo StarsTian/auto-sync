@@ -196,7 +196,7 @@ fn run_discovery_loop(
             Ok(event) => match event {
                 ServiceEvent::ServiceResolved(info) => {
                     let fullname = info.get_fullname().to_string();
-                    let name = info
+                    let raw_name = info
                         .get_property_val_str("device_name")
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| {
@@ -206,6 +206,10 @@ fn run_discovery_loop(
                                 .unwrap_or("unknown")
                                 .to_string()
                         });
+                    // 对来自 mDNS TXT 的设备名做 sanitize：
+                    // 1) 限制最大长度，防止超长名破坏 UI 布局
+                    // 2) 过滤控制字符，防止换行/控制符注入 UI 文本（#5）
+                    let name = sanitize_display_name(&raw_name);
                     let protocol_version = info
                         .get_property_val_str("protocol_version")
                         .and_then(|s| s.parse().ok())
@@ -245,11 +249,10 @@ fn run_discovery_loop(
                     );
                     dirty = true;
                 }
-                ServiceEvent::ServiceRemoved(_, fullname) => {
-                    if devices.remove(&fullname).is_some() {
+                ServiceEvent::ServiceRemoved(_, fullname)
+                    if devices.remove(&fullname).is_some() => {
                         dirty = true;
                     }
-                }
                 _ => {}
             },
             Err(flume::RecvTimeoutError::Timeout) => {}
@@ -287,5 +290,25 @@ fn sanitize_instance_name(name: &str) -> String {
         "AutoSync".to_string()
     } else {
         sanitized
+    }
+}
+
+/// 设备显示名清理：用于展示给 UI 的 device_name（来自 mDNS TXT，不可信）。
+///
+/// 1. 过滤控制字符（含换行 \n、制表 \t 等所有 C0/C1 控制符），防止 UI 文本注入。
+/// 2. 限制最大长度，防止超长名破坏布局。
+/// 3. 空名回退为占位符。
+pub fn sanitize_display_name(name: &str) -> String {
+    const MAX_LEN: usize = 64;
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_LEN)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
     }
 }

@@ -195,14 +195,18 @@ where
 /// 计算文件 xxh3 哈希，返回 "xxh3:<hex>" 格式字符串。
 /// 流式 8KB 缓冲，避免大文件 OOM。
 ///
+/// 注：传输层已改为逐分块哈希校验，发送/接收端不再预读整文件哈希，
+/// 此函数目前仅用于单元测试，保留作通用工具。
+#[allow(dead_code)]
+
 /// 安全提示：xxh3 是非加密哈希，仅用于意外损坏检测，不防恶意篡改。
 /// 在无认证的场景下，攻击者可构造相同哈希的不同数据。
 pub fn compute_file_hash(path: &Path) -> Result<String> {
     use std::io::Read;
     let f = std::fs::File::open(path)?;
-    let mut reader = std::io::BufReader::with_capacity(8192, f);
+    let mut reader = std::io::BufReader::with_capacity(256 * 1024, f);
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; 256 * 1024];
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {

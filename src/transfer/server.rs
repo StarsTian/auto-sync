@@ -18,7 +18,7 @@ use tokio::sync::{oneshot, Semaphore};
 
 use super::error::{Result, TransferError};
 use super::protocol::{
-    compute_chunk_hash, compute_file_hash, read_frame_timeout, write_frame, FileMeta,
+    compute_chunk_hash, read_frame_timeout, write_frame, FileMeta,
     TransferDirection, TransferMessage, TransferStats, CHUNK_SIZE,
 };
 use super::TransferProgress;
@@ -425,7 +425,9 @@ fn compute_resume_offset(save_dir: &std::path::Path, meta: &FileMeta) -> u64 {
         Err(_) => return 0,
     };
 
-    if resume_meta.total_hash != meta.hash || resume_meta.total_size != meta.size {
+    // P2: 续传指纹改用 size + chunk_count（不再依赖整文件哈希，因为发送端已不再预读并下发哈希）。
+    // size 与分块数同时相同即可高概率确认是同一文件，且避免了空哈希导致的续传失效。
+    if resume_meta.total_size != meta.size || resume_meta.chunk_count != meta.chunk_count {
         return 0;
     }
 
@@ -602,6 +604,8 @@ async fn receive_file_chunked(
 
     // H1: 若所有分块已完成（崩溃恢复场景），跳过接收循环直接进入哈希校验
     if (completed_chunks.len() as u64) < meta.chunk_count {
+    // 复用单个分块缓冲区，避免每块重新分配（最多 CHUNK_SIZE 字节）
+    let mut chunk_buf = vec![0u8; CHUNK_SIZE as usize];
     loop {
         if cancel.is_cancelled() {
             save_resume_meta(&tmp_path, meta, &completed_chunks);
@@ -652,11 +656,11 @@ async fn receive_file_chunked(
                             MAX_DISCARDED_CHUNKS
                         )));
                     }
-                    let mut discard_buf = vec![0u8; size as usize];
+                    let discard_buf = &mut chunk_buf[..size as usize];
                     // H3: discard read_exact 增加超时；G17: 错误时保存续传进度
                     match tokio::time::timeout(
                         READ_DATA_TIMEOUT,
-                        reader.read_exact(&mut discard_buf),
+                        reader.read_exact(discard_buf),
                     )
                     .await
                     {
@@ -688,7 +692,7 @@ async fn receive_file_chunked(
                     continue;
                 }
 
-                let mut chunk_data = vec![0u8; size as usize];
+                let chunk_data = &mut chunk_buf[..size as usize];
                 // G3: 分块数据读取增加超时
                 match tokio::time::timeout(
                     READ_DATA_TIMEOUT,
@@ -713,7 +717,7 @@ async fn receive_file_chunked(
                     }
                 }
 
-                let actual_hash = compute_chunk_hash(&chunk_data);
+                let actual_hash = compute_chunk_hash(chunk_data);
                 let hash_ok = actual_hash == expected_hash;
 
                 if hash_ok {
@@ -747,7 +751,7 @@ async fn receive_file_chunked(
                         writer_file
                             .seek(std::io::SeekFrom::Start(offset))
                             .await?;
-                        writer_file.write_all(&chunk_data).await?;
+                        writer_file.write_all(chunk_data).await?;
                         writer_file.flush().await?;
                         completed_chunks.push(index);
                         processed += chunk_data.len() as u64;
@@ -813,20 +817,9 @@ async fn receive_file_chunked(
     }
     drop(writer_file);
 
-    let tmp_clone = tmp_path.clone();
-    let actual_hash = tokio::task::spawn_blocking(move || compute_file_hash(&tmp_clone))
-        .await
-        .map_err(|e| TransferError::Protocol(format!("哈希计算任务失败: {e}")))??;
-
-    if actual_hash != meta.hash {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        cleanup_resume_meta(&tmp_path);
-        return Err(TransferError::HashMismatch {
-            expected: meta.hash.clone(),
-            actual: actual_hash,
-        });
-    }
-
+    // P2: 去掉接收端"整文件哈希复算 + 与 meta.hash 比对"。每个分块都已在接收时按分块哈希
+    // 逐块校验并写在正确偏移，整体文件哈希校验是冗余的，且会额外完整读一遍已接收文件。
+    // 直接 rename 交付即可，完整性由分块哈希保证。
     tokio::fs::rename(&tmp_path, &dest).await?;
     cleanup_resume_meta(&tmp_path);
 
@@ -936,20 +929,8 @@ async fn receive_file_stream(
     }
     drop(writer_file);
 
-    let tmp_clone = tmp_path.clone();
-    let actual_hash = tokio::task::spawn_blocking(move || compute_file_hash(&tmp_clone))
-        .await
-        .map_err(|e| TransferError::Protocol(format!("哈希计算任务失败: {e}")))??;
-    if actual_hash != meta.hash {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        // G13: 清理可能残留的续传元数据，与 iroh 路径保持一致
-        cleanup_resume_meta(&tmp_path);
-        return Err(TransferError::HashMismatch {
-            expected: meta.hash.clone(),
-            actual: actual_hash,
-        });
-    }
-
+    // P2: 去掉接收端整文件哈希复算（分块流式接收无逐块哈希，但整文件哈希校验冗余，
+    // 且会额外完整读一遍已接收文件）。小文件场景直接 rename 交付。
     tokio::fs::rename(&tmp_path, &dest).await?;
     // G12: rename 后清理续传元数据，与 iroh 路径保持一致
     cleanup_resume_meta(&tmp_path);

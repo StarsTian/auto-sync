@@ -30,6 +30,7 @@ pub type ShareStopTx = oneshot::Sender<()>;
 /// - `max_total_upload_size`: 单次请求总上传大小上限（字节）
 pub fn start_share_server(
     manager: ShareManager,
+    stats: super::store::StatsManager,
     port: u16,
     max_upload_size: u64,
     max_total_upload_size: u64,
@@ -72,6 +73,7 @@ pub fn start_share_server(
 
                 let state = Arc::new(AppState {
                     manager: manager_for_thread,
+                    stats: Arc::new(stats),
                     max_upload_size,
                     max_total_upload_size,
                 });
@@ -81,6 +83,8 @@ pub fn start_share_server(
                     .route("/d/:token", get(super::handlers::download_handler))
                     .route("/u/:token", get(super::handlers::upload_form_handler))
                     .route("/u/:token", post(super::handlers::upload_receive_handler))
+                    .route("/meta/:token", get(super::handlers::meta_handler))
+                    .route("/stats", get(super::handlers::stats_handler))
                     .route("/", get(root_handler))
                     // 禁用 axum 默认的 2MB body 限制（Multipart 提取器会通过
                     // with_limited_body() 应用此限制），改用 RequestBodyLimitLayer
@@ -131,7 +135,7 @@ async fn root_handler() -> impl axum::response::IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::share::store::{ShareKind, ShareManager};
+    use crate::share::store::{ShareKind, ShareManager, StatsManager};
 
     /// 回归测试：启动完整 share server，验证 /d/:token 路由能命中 handler
     #[tokio::test]
@@ -152,11 +156,12 @@ mod tests {
                 None,
                 "test".to_string(),
                 None,
+                None,
             )
             .unwrap();
 
         let (port, stop_tx) =
-            start_share_server(mgr, 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+            start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
 
         let client = reqwest::Client::new();
 
@@ -194,11 +199,12 @@ mod tests {
                 None,
                 "中文测试".to_string(),
                 None,
+                None,
             )
             .unwrap();
 
         let (port, stop_tx) =
-            start_share_server(mgr, 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+            start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
         let client = reqwest::Client::new();
 
         let resp = client
@@ -260,7 +266,7 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_path);
     }
 
-    /// 目录下载深度测试：嵌套结构、中文文件名、HTML 结构验证
+    /// 目录下载深度测试：嵌套结构、中文文件名、网盘式当前层级列表验证
     #[tokio::test]
     async fn test_dir_download_structure() {
         // 创建嵌套目录结构
@@ -296,11 +302,12 @@ mod tests {
                 None,
                 "目录测试".to_string(),
                 None,
+                None,
             )
             .unwrap();
 
         let (port, stop_tx) =
-            start_share_server(mgr, 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+            start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
         let client = reqwest::Client::new();
 
         let resp = client
@@ -326,29 +333,32 @@ mod tests {
             content_type
         );
 
-        // 验证 HTML 结构
-        assert!(body.contains("<table"), "应含 <table> 标签");
-        assert!(body.contains("<tbody>"), "应含 <tbody> 标签");
+        // 验证 HTML 结构：当前层级列表 + 子目录入口
+        assert!(body.contains("class=\"listing\""), "应含当前层级列表容器");
         assert!(
-            body.contains("file1.txt") || body.contains("file1"),
+            body.contains("href=\"/d/"),
+            "应包含文件下载链接"
+        );
+        assert!(
+            body.contains("file1.txt</a>"),
             "应包含根目录文件 file1.txt"
         );
         assert!(
-            body.contains("中文文件") || body.contains("&#x"),
-            "应包含中文文件名（原始或转义形式）"
+            body.contains("?dir=%E5%AD%90%E7%9B%AE%E5%BD%95"),
+            "应包含进入子目录的导航链接"
         );
         assert!(
-            body.contains("子目录") || body.contains("&#x5b50;") || body.contains("nested"),
-            "应包含子目录路径"
+            !body.contains("deep.bin</a>"),
+            "根目录页不应直接展示深层目录中的文件"
         );
         assert!(
-            body.contains("deep.bin") || body.contains("deep"),
-            "应包含深层文件"
+            !body.contains("中文文件.txt</a>"),
+            "根目录页不应直接展开子目录文件"
         );
 
-        // 关键检查：HTML 列表应含下载链接（<a href）和 ZIP 按钮链接（zip=1）
+        // 关键检查：网盘式目录页仍应保留单文件下载和 ZIP 下载能力
         assert!(
-            body.contains("<a href") || body.contains("<a class=\"dl\""),
+            body.contains("<a href") || body.contains("entry-title"),
             "应包含文件下载链接 <a href>"
         );
         assert!(
@@ -358,6 +368,523 @@ mod tests {
         assert!(
             body.contains("?file="),
             "应包含单文件下载链接 ?file="
+        );
+
+        let _ = stop_tx.send(());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 目录下载页不应把深层文件在根目录直接展开，而应通过目录导航进入
+    #[tokio::test]
+    async fn test_dir_download_renders_folder_tree() {
+        let mut base = std::env::temp_dir();
+        base.push(format!("autosync_dir_tree_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        std::fs::write(base.join("root.txt"), b"root").unwrap();
+
+        let subdir = base.join("子目录");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(subdir.join("中文文件.txt"), "中文内容".as_bytes()).unwrap();
+
+        let nested = subdir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("deep.bin"), b"deep").unwrap();
+
+        let mgr = ShareManager::new_in_memory();
+        let record = mgr
+            .create_share(
+                ShareKind::Dir {
+                    path: base.clone(),
+                    file_count: 3,
+                    total_size: 12,
+                },
+                None,
+                None,
+                "目录树测试".to_string(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (port, stop_tx) =
+            start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+        let body = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{}/d/{}", port, record.token))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        assert!(
+            body.contains("?dir=%E5%AD%90%E7%9B%AE%E5%BD%95"),
+            "应把子目录渲染为可进入的文件夹入口"
+        );
+        assert!(
+            !body.contains("?dir=%E5%AD%90%E7%9B%AE%E5%BD%95%2Fnested"),
+            "根目录页不应直接展示深层目录入口"
+        );
+        assert!(
+            !body.contains("中文文件.txt</a>"),
+            "根目录页不应直接展开子目录中的文件"
+        );
+        assert!(
+            !body.contains("deep.bin</a>"),
+            "根目录页不应直接展开深层文件"
+        );
+        assert!(
+            !body.contains("子目录/nested/deep.bin"),
+            "页面不应把深层文件以扁平完整路径直接展示"
+        );
+
+        let _ = stop_tx.send(());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 目录下载页应像网盘一样按当前层级浏览，并支持进入子目录和面包屑导航
+    #[tokio::test]
+    async fn test_dir_download_supports_cloud_style_navigation() {
+        let mut base = std::env::temp_dir();
+        base.push(format!("autosync_dir_nav_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        std::fs::write(base.join("root.txt"), b"root").unwrap();
+
+        let subdir = base.join("docs");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(subdir.join("readme.md"), b"hello").unwrap();
+
+        let nested = subdir.join("images");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("logo.png"), b"png").unwrap();
+
+        let mgr = ShareManager::new_in_memory();
+        let record = mgr
+            .create_share(
+                ShareKind::Dir {
+                    path: base.clone(),
+                    file_count: 3,
+                    total_size: 12,
+                },
+                None,
+                None,
+                "网盘目录测试".to_string(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (port, stop_tx) =
+            start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+        let client = reqwest::Client::new();
+
+        let root_body = client
+            .get(format!("http://127.0.0.1:{}/d/{}", port, record.token))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        assert!(
+            root_body.contains("docs</a>"),
+            "根目录页应显示子文件夹入口"
+        );
+        assert!(
+            root_body.contains("?dir=docs"),
+            "子文件夹应可点击进入"
+        );
+        assert!(
+            root_body.contains("root.txt</a>"),
+            "根目录文件应显示在当前层级"
+        );
+        assert!(
+            !root_body.contains("logo.png</a>"),
+            "根目录页不应直接把深层文件全部展开"
+        );
+
+        let docs_body = client
+            .get(format!(
+                "http://127.0.0.1:{}/d/{}?dir=docs",
+                port, record.token
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        assert!(
+            docs_body.contains("全部文件"),
+            "子目录页应显示返回根目录的面包屑"
+        );
+        assert!(
+            docs_body.contains("docs"),
+            "子目录页应显示当前目录名称"
+        );
+        assert!(
+            docs_body.contains("readme.md</a>"),
+            "子目录页应展示当前目录下的文件"
+        );
+        assert!(
+            docs_body.contains("?dir=docs%2Fimages"),
+            "子目录页应支持继续进入更深层目录"
+        );
+        assert!(
+            !docs_body.contains("root.txt</a>"),
+            "进入子目录后不应继续展示根目录文件"
+        );
+
+        let _ = stop_tx.send(());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 目录页中的文件夹应支持直接下载当前文件夹 ZIP，而不必先进入目录
+    #[tokio::test]
+    async fn test_dir_download_supports_folder_direct_zip_download() {
+        let mut base = std::env::temp_dir();
+        base.push(format!("autosync_dir_folder_zip_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let subdir = base.join("docs");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(subdir.join("readme.md"), b"hello docs").unwrap();
+
+        let mgr = ShareManager::new_in_memory();
+        let record = mgr
+            .create_share(
+                ShareKind::Dir {
+                    path: base.clone(),
+                    file_count: 1,
+                    total_size: 10,
+                },
+                None,
+                None,
+                "文件夹直接下载".to_string(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (port, stop_tx) =
+            start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+        let client = reqwest::Client::new();
+
+        let root_body = client
+            .get(format!("http://127.0.0.1:{}/d/{}", port, record.token))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        assert!(
+            root_body.contains("?dir=docs&amp;zip=1") || root_body.contains("?dir=docs&zip=1"),
+            "文件夹行应提供直接下载当前文件夹 ZIP 的入口"
+        );
+
+        let resp = client
+            .get(format!(
+                "http://127.0.0.1:{}/d/{}?dir=docs&zip=1",
+                port, record.token
+            ))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), 200, "文件夹直接 ZIP 下载应返回 200");
+        assert_eq!(
+            resp.headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+            "application/zip",
+            "文件夹直接下载应返回 ZIP 响应"
+        );
+
+        let body = resp.bytes().await.unwrap();
+        let cursor = std::io::Cursor::new(body.to_vec());
+        let mut archive = zip::ZipArchive::new(cursor).expect("应能解析为合法 ZIP");
+
+        let mut found_readme = false;
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i).unwrap();
+            if file.name() == "readme.md" {
+                let mut buf = Vec::new();
+                std::io::copy(&mut file, &mut buf).unwrap();
+                assert_eq!(buf, b"hello docs");
+                found_readme = true;
+            }
+        }
+        assert!(found_readme, "文件夹 ZIP 应包含目录中的文件");
+
+        let _ = stop_tx.send(());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 网盘式目录页应显示返回上一级入口和文件夹摘要信息
+    #[tokio::test]
+    async fn test_dir_download_shows_parent_link_and_folder_summary() {
+        let mut base = std::env::temp_dir();
+        base.push(format!("autosync_dir_summary_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let docs = base.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("a.txt"), b"abc").unwrap();
+        std::fs::write(docs.join("b.txt"), b"defg").unwrap();
+
+        let inner = docs.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("c.txt"), b"xyz").unwrap();
+
+        let mgr = ShareManager::new_in_memory();
+        let record = mgr
+            .create_share(
+                ShareKind::Dir {
+                    path: base.clone(),
+                    file_count: 3,
+                    total_size: 10,
+                },
+                None,
+                None,
+                "目录增强测试".to_string(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (port, stop_tx) =
+            start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+        let client = reqwest::Client::new();
+
+        let root_body = client
+            .get(format!("http://127.0.0.1:{}/d/{}", port, record.token))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        assert!(
+            root_body.contains("3 个文件"),
+            "根目录中的文件夹行应展示递归文件数量摘要"
+        );
+        assert!(
+            root_body.contains("10 B"),
+            "根目录中的文件夹行应展示总大小摘要"
+        );
+
+        let docs_body = client
+            .get(format!(
+                "http://127.0.0.1:{}/d/{}?dir=docs",
+                port, record.token
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        assert!(
+            docs_body.contains("返回上一级"),
+            "子目录页应提供显式返回上一级入口"
+        );
+        assert!(
+            docs_body.contains("?dir=") || docs_body.contains(&format!("/d/{}", record.token)),
+            "返回上一级入口应包含可点击链接"
+        );
+
+        let _ = stop_tx.send(());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 网盘式目录页应显示当前目录统计、修改时间，并支持大小/时间排序
+    #[tokio::test]
+    async fn test_dir_download_supports_stats_and_sorting() {
+        fn write_with_mtime(path: &std::path::Path, content: &[u8], modified: std::time::SystemTime) {
+            std::fs::write(path, content).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(modified).unwrap();
+        }
+
+        let mut base = std::env::temp_dir();
+        base.push(format!("autosync_dir_sort_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let docs = base.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("nested.txt"), b"dd").unwrap();
+
+        let older = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let newer = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        write_with_mtime(&base.join("alpha.txt"), b"abc", older);
+        write_with_mtime(&base.join("zeta.txt"), b"12345678", newer);
+
+        let mgr = ShareManager::new_in_memory();
+        let record = mgr
+            .create_share(
+                ShareKind::Dir {
+                    path: base.clone(),
+                    file_count: 3,
+                    total_size: 13,
+                },
+                None,
+                None,
+                "目录排序测试".to_string(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (port, stop_tx) =
+            start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+        let client = reqwest::Client::new();
+
+        let root_body = client
+            .get(format!("http://127.0.0.1:{}/d/{}", port, record.token))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        assert!(root_body.contains("当前目录"), "目录页应显示当前目录统计标题");
+        assert!(root_body.contains("1 个文件夹"), "目录页应显示当前层文件夹数");
+        assert!(root_body.contains("2 个文件"), "目录页应显示当前层文件数");
+        assert!(root_body.contains("修改于"), "目录页应显示条目修改时间");
+
+        let size_sorted_body = client
+            .get(format!(
+                "http://127.0.0.1:{}/d/{}?sort=size_desc",
+                port, record.token
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let zeta_index = size_sorted_body.find("zeta.txt</a>").unwrap();
+        let alpha_index = size_sorted_body.find("alpha.txt</a>").unwrap();
+        assert!(
+            zeta_index < alpha_index,
+            "按大小降序时，大文件应排在小文件前面"
+        );
+
+        let time_sorted_body = client
+            .get(format!(
+                "http://127.0.0.1:{}/d/{}?sort=time_desc",
+                port, record.token
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let newer_index = time_sorted_body.find("zeta.txt</a>").unwrap();
+        let older_index = time_sorted_body.find("alpha.txt</a>").unwrap();
+        assert!(
+            newer_index < older_index,
+            "按时间降序时，较新的文件应排在较旧文件前面"
+        );
+
+        let _ = stop_tx.send(());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 网盘式目录页应显示列表表头，并支持当前目录关键字搜索
+    #[tokio::test]
+    async fn test_dir_download_supports_table_header_and_search() {
+        let mut base = std::env::temp_dir();
+        base.push(format!("autosync_dir_search_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+
+        std::fs::write(base.join("alpha.txt"), b"aaa").unwrap();
+        std::fs::write(base.join("beta.txt"), b"bbb").unwrap();
+        std::fs::create_dir_all(base.join("design-docs")).unwrap();
+
+        let mgr = ShareManager::new_in_memory();
+        let record = mgr
+            .create_share(
+                ShareKind::Dir {
+                    path: base.clone(),
+                    file_count: 2,
+                    total_size: 6,
+                },
+                None,
+                None,
+                "目录搜索测试".to_string(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (port, stop_tx) =
+            start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+        let client = reqwest::Client::new();
+
+        let root_body = client
+            .get(format!("http://127.0.0.1:{}/d/{}", port, record.token))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        assert!(root_body.contains("名称"), "目录页应显示名称表头");
+        assert!(root_body.contains("修改时间"), "目录页应显示修改时间表头");
+        assert!(root_body.contains("大小"), "目录页应显示大小表头");
+        assert!(root_body.contains("操作"), "目录页应显示操作表头");
+        assert!(root_body.contains("搜索当前目录"), "目录页应显示搜索框");
+
+        let search_body = client
+            .get(format!(
+                "http://127.0.0.1:{}/d/{}?q=beta",
+                port, record.token
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        assert!(search_body.contains("beta.txt</a>"), "搜索结果应保留命中文件");
+        assert!(
+            !search_body.contains("alpha.txt</a>"),
+            "搜索结果不应包含未命中的文件"
+        );
+        assert!(
+            !search_body.contains("design-docs</a>"),
+            "搜索结果不应包含未命中的文件夹"
+        );
+
+        let empty_body = client
+            .get(format!(
+                "http://127.0.0.1:{}/d/{}?q=missing",
+                port, record.token
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        assert!(
+            empty_body.contains("没有找到匹配项"),
+            "搜索无结果时应给出明确提示"
         );
 
         let _ = stop_tx.send(());
@@ -383,11 +910,12 @@ mod tests {
                 None,
                 "空目录".to_string(),
                 None,
+                None,
             )
             .unwrap();
 
         let (port, stop_tx) =
-            start_share_server(mgr, 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+            start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
         let client = reqwest::Client::new();
 
         let resp = client
@@ -432,11 +960,12 @@ mod tests {
                 None,
                 "单文件下载测试".to_string(),
                 None,
+                None,
             )
             .unwrap();
 
         let (port, stop_tx) =
-            start_share_server(mgr, 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+            start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
         let client = reqwest::Client::new();
 
         let resp = client
@@ -500,11 +1029,12 @@ mod tests {
                 None,
                 "路径穿越测试".to_string(),
                 None,
+                None,
             )
             .unwrap();
 
         let (port, stop_tx) =
-            start_share_server(mgr, 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+            start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
         let client = reqwest::Client::new();
 
         let resp = client
@@ -556,11 +1086,12 @@ mod tests {
                 None,
                 "ZIP下载测试".to_string(),
                 None,
+                None,
             )
             .unwrap();
 
         let (port, stop_tx) =
-            start_share_server(mgr, 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+            start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
         let client = reqwest::Client::new();
 
         let resp = client
@@ -635,10 +1166,11 @@ mod tests {
                 None,
                 "上传非法文件名测试".to_string(),
                 None,
+                None,
             )
             .unwrap();
 
-        let (port, stop_tx) = start_share_server(mgr, 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+        let (port, stop_tx) = start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, 32 * 1024 * 1024).unwrap();
         let client = reqwest::Client::new();
         let boundary = "autosync-boundary-invalid";
         let body = format!(
@@ -683,11 +1215,12 @@ mod tests {
                 None,
                 "上传空间判断测试".to_string(),
                 None,
+                None,
             )
             .unwrap();
 
         let huge_total_limit = u64::MAX / 4;
-        let (port, stop_tx) = start_share_server(mgr, 0, 1024 * 1024, huge_total_limit).unwrap();
+        let (port, stop_tx) = start_share_server(mgr, StatsManager::load(std::path::PathBuf::from("/dev/null")), 0, 1024 * 1024, huge_total_limit).unwrap();
         let client = reqwest::Client::new();
         let boundary = "autosync-boundary-tiny";
         let body = format!(

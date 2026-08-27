@@ -362,7 +362,9 @@ pub fn sync_one(
                 continue;
             }
             let abs = entry.path();
-            let bytes = fs::metadata(abs).map(|m| m.len()).unwrap_or(0);
+            let (bytes, src_mtime) = fs::metadata(abs)
+                .map(|m| (m.len(), m.modified().ok()))
+                .unwrap_or((0, None));
             processed += 1;
 
             // 节流发送进度
@@ -385,6 +387,7 @@ pub fn sync_one(
                 abs: abs.to_path_buf(),
                 rel: rel.to_path_buf(),
                 bytes,
+                src_mtime,
             };
             let outcome = process_one_file(&ctx, cancel, source, target, &task);
             merge_outcome(&mut stats, outcome);
@@ -454,11 +457,14 @@ pub fn sync_one(
                 continue;
             }
             let abs = entry.path();
-            let bytes = fs::metadata(abs).map(|m| m.len()).unwrap_or(0);
+            let (bytes, src_mtime) = fs::metadata(abs)
+                .map(|m| (m.len(), m.modified().ok()))
+                .unwrap_or((0, None));
             let task = SyncTask {
                 abs: abs.to_path_buf(),
                 rel: rel.to_path_buf(),
                 bytes,
+                src_mtime,
             };
             // 阻塞发送（背压）；workers 全退出时返回 Err → 终止
             if task_tx.send(task).is_err() {
@@ -570,7 +576,7 @@ pub fn sync_one(
 
 /// 估算同步到目标所需的总字节数。
 ///
-/// 流式遍历 `source` 下所有文件（应用排除规则），对 `should_copy(abs, &dest)`
+/// 流式遍历 `source` 下所有文件（应用排除规则），对 `should_copy(abs, &dest, ...)`
 /// 返回 true 的文件累加其大小。**不读文件内容**，仅读取元数据。
 ///
 /// 用途：在同步前给用户预估磁盘占用、检查目标磁盘空间是否足够。
@@ -603,10 +609,16 @@ pub fn estimate_pending_bytes(
             continue;
         }
         let dest = target.join(rel);
-        if should_copy(entry.path(), &dest).unwrap_or(false) {
-            if let Ok(meta) = fs::metadata(entry.path()) {
-                total = total.saturating_add(meta.len());
-            }
+        // 预取一次元数据，既供 should_copy 使用（避免其内部再次 stat），
+        // 也用于累加待同步字节数，省去一次冗余的 fs::metadata。
+        let src_meta = match fs::metadata(entry.path()) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let src_size = src_meta.len();
+        let src_mtime = src_meta.modified().ok();
+        if should_copy(entry.path(), &dest, Some(src_size), src_mtime).unwrap_or(false) {
+            total = total.saturating_add(src_size);
         }
     }
     total
@@ -806,7 +818,15 @@ fn delete_orphan_files(
 ///
 /// 安全性：使用 `symlink_metadata` 而非 `metadata`/`exists()`，不跟随符号链接（M4），
 /// 防止目标为符号链接时被 `File::create` 跟随写入到链接目标位置（路径穿越）。
-fn should_copy(source: &Path, target: &Path) -> Result<bool> {
+///
+/// `cached_src_size` / `cached_src_mtime`：调用方预取的源文件元数据，避免重复 stat。
+/// 传 `None` 时函数自行读取（向后兼容）。
+fn should_copy(
+    source: &Path,
+    target: &Path,
+    cached_src_size: Option<u64>,
+    cached_src_mtime: Option<std::time::SystemTime>,
+) -> Result<bool> {
     // 用 symlink_metadata 不跟随符号链接，目标为符号链接视为需要覆盖
     let dst_link_meta = fs::symlink_metadata(target);
     if dst_link_meta.is_err() {
@@ -823,16 +843,27 @@ fn should_copy(source: &Path, target: &Path) -> Result<bool> {
         return Ok(true);
     }
 
-    let src_meta = fs::metadata(source).context("读取源文件元数据失败")?;
+    // 使用预取的源文件大小，避免冗余 stat 系统调用
+    let src_size = match cached_src_size {
+        Some(s) => s,
+        None => fs::metadata(source).context("读取源文件元数据失败")?.len(),
+    };
     // 目标非符号链接，此时 metadata 安全
     let dst_meta = fs::metadata(target).context("读取目标文件元数据失败")?;
 
     // 大小不同则需要复制
-    if src_meta.len() != dst_meta.len() {
+    if src_size != dst_meta.len() {
         return Ok(true);
     }
 
-    let src_mtime = src_meta.modified().context("读取源 mtime 失败")?;
+    // 使用预取的源 mtime，避免冗余 modified() 系统调用
+    let src_mtime = match cached_src_mtime {
+        Some(t) => t,
+        None => fs::metadata(source)
+            .context("读取源文件元数据失败")?
+            .modified()
+            .context("读取源 mtime 失败")?,
+    };
     let dst_mtime = dst_meta.modified().context("读取目标 mtime 失败")?;
 
     // 源 mtime 晚于目标 mtime 则需要复制
@@ -840,7 +871,17 @@ fn should_copy(source: &Path, target: &Path) -> Result<bool> {
         return Ok(true);
     }
 
-    // 目标时间戳不早于源时，仍需比对内容，避免目标被手工改坏但大小碰巧相同。
+    // 优化：size 相同且 mtime 完全相同 → 内容必然一致，跳过昂贵的双哈希比对。
+    // 分块复制会保留源文件的 mtime（见 copy_file_chunked 末尾 set_times），
+    // 因此已成功同步的文件满足 src_mtime == dst_mtime，无需再对两个文件各算一次 xxh3，
+    // 否则手动重同步会对每个未变更文件都做两次全量哈希，是手动同步的主要开销来源。
+    // 仅当 size 相同但源 mtime 比目标更早（目标被回退等异常）时才回退到内容哈希比对。
+    if src_mtime == dst_mtime {
+        return Ok(false);
+    }
+
+    // 目标时间戳不晚于源、但 mtime 比目标更早（异常）：比对内容，
+    // 避免目标被手工改坏但大小碰巧相同的情况被漏判。
     if compute_xxh3(source).ok() != compute_xxh3(target).ok() {
         return Ok(true);
     }
@@ -1266,6 +1307,7 @@ struct SyncTask {
     abs: PathBuf,
     rel: PathBuf,
     bytes: u64,
+    src_mtime: Option<std::time::SystemTime>,
 }
 
 /// 单文件处理结果（消费者 → 主线程聚合）
@@ -1298,12 +1340,12 @@ impl FileOutcome {
 }
 
 /// 计算文件 xxh3 哈希。流式读取避免大文件一次性读入内存。
-fn compute_xxh3(path: &Path) -> Result<u64> {
+pub fn compute_xxh3(path: &Path) -> Result<u64> {
     use std::io::BufReader;
     let f = fs::File::open(path).context("打开文件计算哈希失败")?;
-    let mut reader = BufReader::with_capacity(8192, f);
+    let mut reader = BufReader::with_capacity(256 * 1024, f);
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; 256 * 1024];
     loop {
         let n = reader.read(&mut buf).context("读取文件计算哈希失败")?;
         if n == 0 {
@@ -1377,7 +1419,7 @@ fn rename_detection_pass(
         }
         let dest = target.join(rel);
         // 仅对需要复制的文件检测重命名
-        if !matches!(should_copy(entry.path(), &dest), Ok(true)) {
+        if !matches!(should_copy(entry.path(), &dest, None, None), Ok(true)) {
             continue;
         }
         let size = fs::metadata(entry.path()).map(|m| m.len()).unwrap_or(0);
@@ -1556,7 +1598,7 @@ fn process_one_file(
     let mut out = FileOutcome::empty();
     let dest = target.join(&task.rel);
 
-    match should_copy(&task.abs, &dest) {
+    match should_copy(&task.abs, &dest, Some(task.bytes), task.src_mtime) {
         Ok(true) => {
             if ctx.dry_run {
                 // Dry-run：不写入，仅记录将要执行的操作
@@ -1793,6 +1835,7 @@ mod tests {
             verify_hash: false,
             detect_renames: false,
             compiled_exclude: Vec::new(),
+            compiled_exclude_names: Default::default(),
             share_server_enabled: false,
             share_server_port: 0,
             share_save_dir: String::new(),
@@ -1914,6 +1957,7 @@ mod tests {
             verify_hash: false,
             detect_renames: false,
             compiled_exclude: Vec::new(),
+            compiled_exclude_names: Default::default(),
             share_server_enabled: false,
             share_server_port: 0,
             share_save_dir: String::new(),
@@ -1958,6 +2002,7 @@ mod tests {
             verify_hash: false,
             detect_renames: false,
             compiled_exclude: Vec::new(),
+            compiled_exclude_names: Default::default(),
             share_server_enabled: false,
             share_server_port: 0,
             share_save_dir: String::new(),
@@ -2072,7 +2117,7 @@ mod tests {
         let src = tmp.join("s.txt");
         fs::write(&src, "x").unwrap();
         let dst = tmp.join("nonexistent.txt");
-        assert!(should_copy(&src, &dst).unwrap());
+        assert!(should_copy(&src, &dst, None, None).unwrap());
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -2096,7 +2141,7 @@ mod tests {
         write_with_mtime(&dst, "BBBB", newer);
 
         assert!(
-            should_copy(&src, &dst).unwrap(),
+            should_copy(&src, &dst, None, None).unwrap(),
             "目标内容不同，即使大小相同且 mtime 更新，也应触发复制"
         );
 
